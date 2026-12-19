@@ -97,6 +97,35 @@ pub const KEY_SPECIAL_BG: Color = rgba(0, 0, 0, 0.30);
 pub const KEY_SPECIAL_HOVER: Color = rgba(255, 255, 255, 0.11);
 pub const KEY_SPECIAL_PRESSED: Color = rgba(255, 255, 255, 0.20);
 
+// Focus Mode C (Pure Achromatic Optical Liquid Glass — Zero Color Bias):
+// Focused keycap lifts into luminous frosted crystal with a crisp 1.75 px white border
+// and subtle white outer glow, while unfocused keys recede slightly.
+pub const KEY_FOCUS_TOP: Color = rgba(255, 255, 255, 0.36);
+pub const KEY_FOCUS_BOT: Color = rgba(255, 255, 255, 0.28);
+pub const KEY_FOCUS_PRESSED: Color = rgba(255, 255, 255, 0.44);
+pub const RIM_KEY_FOCUS: Color = rgba(255, 255, 255, 0.92);
+pub const RIM_KEY_FOCUS_WIDTH: f32 = 1.75;
+
+pub const KEY_ALPHA_DIM_TOP: Color = rgba(255, 255, 255, 0.065);
+pub const KEY_ALPHA_DIM_BOT: Color = rgba(255, 255, 255, 0.03);
+pub const KEY_SPECIAL_DIM_BG: Color = rgba(0, 0, 0, 0.34);
+pub const RIM_KEY_ALPHA_DIM: Color = rgba(255, 255, 255, 0.09);
+pub const RIM_KEY_SPECIAL_DIM: Color = rgba(255, 255, 255, 0.07);
+
+pub const KEY_FOCUS_GLOW_GPU: Shadow = Shadow {
+    color: rgba(255, 255, 255, 0.26),
+    offset: Vector::ZERO,
+    blur_radius: 10.0,
+};
+
+// Pure monochrome controller badge pills (zero Xbox color tints)
+pub const PAD_BADGE_BG: Color = rgba(255, 255, 255, 0.11);
+pub const PAD_BADGE_BORDER: Color = rgba(255, 255, 255, 0.24);
+pub const PAD_BADGE_TEXT: Color = rgba(238, 238, 238, 0.88);
+pub const PAD_BADGE_ON_CRYSTAL_BG: Color = rgba(12, 15, 22, 0.14);
+pub const PAD_BADGE_ON_CRYSTAL_BORDER: Color = rgba(12, 15, 22, 0.30);
+pub const RADIUS_BADGE: f32 = 4.0;
+
 // Recessed tracks & utility pills
 pub const TRACK_BG: Color = rgba(0, 0, 0, 0.38);
 pub const GLASS_LENS_TOP: Color = rgba(255, 255, 255, 0.23);
@@ -122,6 +151,8 @@ pub const TEXT_PRIMARY: Color = rgba(252, 252, 252, 0.98);
 pub const TEXT_SECONDARY: Color = rgba(222, 222, 222, 0.90);
 pub const TEXT_MUTED: Color = rgba(188, 188, 188, 0.72);
 pub const TEXT_HINT: Color = rgba(208, 208, 208, 0.56);
+pub const TEXT_DIM_PRIMARY: Color = rgba(214, 214, 214, 0.78);
+pub const TEXT_DIM_SECONDARY: Color = rgba(196, 196, 196, 0.70);
 
 // Restrained status tones (offline banner only)
 pub const WARN_TEXT: Color = rgba(251, 191, 74, 1.0);
@@ -189,6 +220,45 @@ pub fn alpha_key_bg(hovered: bool) -> Background {
         )
     } else {
         linear(180.0, &[(0.0, KEY_ALPHA_TOP), (1.0, KEY_ALPHA_BOT)])
+    }
+}
+
+pub fn alpha_key_dim_bg() -> Background {
+    linear(
+        180.0,
+        &[(0.0, KEY_ALPHA_DIM_TOP), (1.0, KEY_ALPHA_DIM_BOT)],
+    )
+}
+
+pub fn focus_key_bg() -> Background {
+    linear(180.0, &[(0.0, KEY_FOCUS_TOP), (1.0, KEY_FOCUS_BOT)])
+}
+
+pub fn pad_badge_style(on_crystal: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| {
+        if on_crystal {
+            container::Style {
+                background: Some(PAD_BADGE_ON_CRYSTAL_BG.into()),
+                border: Border {
+                    color: PAD_BADGE_ON_CRYSTAL_BORDER,
+                    width: 1.0,
+                    radius: RADIUS_BADGE.into(),
+                },
+                text_color: Some(ON_CRYSTAL),
+                ..container::Style::default()
+            }
+        } else {
+            container::Style {
+                background: Some(PAD_BADGE_BG.into()),
+                border: Border {
+                    color: PAD_BADGE_BORDER,
+                    width: 1.0,
+                    radius: RADIUS_BADGE.into(),
+                },
+                text_color: Some(PAD_BADGE_TEXT),
+                ..container::Style::default()
+            }
+        }
     }
 }
 
@@ -300,32 +370,101 @@ pub enum KeyStyleKind {
     ActiveCrystal,
 }
 
-pub fn key_button_style(kind: KeyStyleKind) -> impl Fn(&Theme, button::Status) -> button::Style {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyVisual {
+    pub kind: KeyStyleKind,
+    pub focused: bool,
+    pub dimmed: bool,
+    pub is_gpu: bool,
+}
+
+impl KeyVisual {
+    pub const fn new(kind: KeyStyleKind, focused: bool, dimmed: bool, is_gpu: bool) -> Self {
+        Self {
+            kind,
+            focused,
+            dimmed,
+            is_gpu,
+        }
+    }
+}
+
+pub fn key_button_style(visual: KeyVisual) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme, status| {
         let hovered = matches!(status, button::Status::Hovered);
         let pressed = matches!(status, button::Status::Pressed);
 
-        let (bg, border_color, text_color) = match kind {
+        if visual.focused {
+            let (bg, border_color, text_color) = match visual.kind {
+                KeyStyleKind::ActiveCrystal => {
+                    let bg = if pressed {
+                        Background::Color(CRYSTAL_PRESSED)
+                    } else {
+                        Background::Color(CRYSTAL_HOVER)
+                    };
+                    (bg, RIM_CRYSTAL, ON_CRYSTAL)
+                }
+                KeyStyleKind::Alpha | KeyStyleKind::Special => {
+                    let bg = if pressed {
+                        Background::Color(KEY_FOCUS_PRESSED)
+                    } else {
+                        focus_key_bg()
+                    };
+                    (bg, RIM_KEY_FOCUS, TEXT_PRIMARY)
+                }
+            };
+            let shadow = if visual.is_gpu {
+                KEY_FOCUS_GLOW_GPU
+            } else {
+                Shadow::default()
+            };
+            return button::Style {
+                background: Some(bg),
+                text_color,
+                border: Border {
+                    color: border_color,
+                    width: RIM_KEY_FOCUS_WIDTH,
+                    radius: RADIUS_KEY.into(),
+                },
+                shadow,
+                snap: true,
+            };
+        }
+
+        let (bg, border_color, text_color) = match visual.kind {
             KeyStyleKind::Alpha => {
                 let bg = if pressed {
                     Background::Color(KEY_ALPHA_PRESSED)
+                } else if hovered {
+                    alpha_key_bg(true)
+                } else if visual.dimmed {
+                    alpha_key_dim_bg()
                 } else {
-                    alpha_key_bg(hovered)
+                    alpha_key_bg(false)
                 };
                 let rim = if pressed {
                     RIM_LENS
                 } else if hovered {
                     RIM_KEY_ALPHA_HOVER
+                } else if visual.dimmed {
+                    RIM_KEY_ALPHA_DIM
                 } else {
                     RIM_KEY_ALPHA
                 };
-                (bg, rim, TEXT_PRIMARY)
+                let fg = if visual.dimmed && !hovered && !pressed {
+                    TEXT_DIM_PRIMARY
+                } else {
+                    TEXT_PRIMARY
+                };
+                (bg, rim, fg)
             }
             KeyStyleKind::Special => {
                 let bg = if pressed {
                     Background::Color(KEY_SPECIAL_PRESSED)
                 } else if hovered {
                     Background::Color(KEY_SPECIAL_HOVER)
+                } else if visual.dimmed {
+                    Background::Color(KEY_SPECIAL_DIM_BG)
                 } else {
                     Background::Color(KEY_SPECIAL_BG)
                 };
@@ -333,18 +472,19 @@ pub fn key_button_style(kind: KeyStyleKind) -> impl Fn(&Theme, button::Status) -
                     RIM_LENS
                 } else if hovered {
                     RIM_KEY_SPECIAL_HOVER
+                } else if visual.dimmed {
+                    RIM_KEY_SPECIAL_DIM
                 } else {
                     RIM_KEY_SPECIAL
                 };
-                (
-                    bg,
-                    rim,
-                    if hovered || pressed {
-                        TEXT_PRIMARY
-                    } else {
-                        TEXT_SECONDARY
-                    },
-                )
+                let fg = if hovered || pressed {
+                    TEXT_PRIMARY
+                } else if visual.dimmed {
+                    TEXT_DIM_SECONDARY
+                } else {
+                    TEXT_SECONDARY
+                };
+                (bg, rim, fg)
             }
             KeyStyleKind::ActiveCrystal => {
                 let bg = if pressed {
@@ -532,6 +672,15 @@ mod tests {
             ("KEY_SPECIAL_BG", KEY_SPECIAL_BG),
             ("TEXT_PRIMARY", TEXT_PRIMARY),
             ("TEXT_SECONDARY", TEXT_SECONDARY),
+            ("TEXT_DIM_PRIMARY", TEXT_DIM_PRIMARY),
+            ("TEXT_DIM_SECONDARY", TEXT_DIM_SECONDARY),
+            ("KEY_FOCUS_TOP", KEY_FOCUS_TOP),
+            ("KEY_FOCUS_BOT", KEY_FOCUS_BOT),
+            ("RIM_KEY_FOCUS", RIM_KEY_FOCUS),
+            ("KEY_FOCUS_GLOW_GPU", KEY_FOCUS_GLOW_GPU.color),
+            ("PAD_BADGE_BG", PAD_BADGE_BG),
+            ("PAD_BADGE_BORDER", PAD_BADGE_BORDER),
+            ("PAD_BADGE_TEXT", PAD_BADGE_TEXT),
         ] {
             assert!(
                 (c.b - c.r) <= 0.015,

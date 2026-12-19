@@ -2,7 +2,7 @@
 
 use glasskey_core::Layer;
 
-use crate::repeat::PointerSource;
+use crate::{gamepad::PadAction, repeat::PointerSource};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RenderCaps {
@@ -38,4 +38,7 @@ pub enum Message {
     RenderCaps(RenderCaps),
     DaemonStatus(DaemonStatus),
     FcitxChanged(Option<ImInfo>),
+    GamepadConnected(bool),
+    PadDown(PadAction),
+    PadUp(PadAction),
 }

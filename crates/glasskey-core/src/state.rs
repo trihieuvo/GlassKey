@@ -49,7 +49,7 @@ impl OskState {
         Self {
             layer: Layer::Main,
             caps_lock: false,
-            focus: (0, 0),
+            focus: (2, 5), // home-row center 'g'
             shift: ModifierSlot::default(),
             ctrl: ModifierSlot::default(),
             alt: ModifierSlot::default(),
@@ -64,6 +64,15 @@ impl OskState {
     pub fn set_layer(&mut self, layer: Layer) {
         self.layer = layer;
         self.clamp_focus();
+    }
+
+    /// Toggles between `Layer::Main` and `Layer::SymFn`, clamping focus cleanly.
+    pub fn toggle_layer(&mut self) {
+        let next = match self.layer {
+            Layer::Main => Layer::SymFn,
+            Layer::SymFn => Layer::Main,
+        };
+        self.set_layer(next);
     }
 
     pub fn caps_lock(&self) -> bool {
@@ -168,12 +177,7 @@ impl OskState {
                 self.caps_lock = !self.caps_lock;
                 vec![(KEY_CAPSLOCK, true), (KEY_CAPSLOCK, false)]
             }
-            KeyKind::Key(code) => {
-                let active_mods = self.active_modifier_codes(&[]);
-                let events = wrap_sequence(&active_mods, &[code]);
-                self.clear_one_shot();
-                events
-            }
+            KeyKind::Key(code) => self.press_direct_key(code),
             KeyKind::ShiftedKey(code) => {
                 let mut active_mods = self.active_modifier_codes(&[]);
                 if !active_mods.contains(&KEY_LEFTSHIFT) {
@@ -192,24 +196,35 @@ impl OskState {
         }
     }
 
+    /// Emits `code` wrapped with all active sticky modifiers and clears `OneShot` modifiers.
+    pub fn press_direct_key(&mut self, code: u16) -> Vec<(u16, bool)> {
+        let active_mods = self.active_modifier_codes(&[]);
+        let events = wrap_sequence(&active_mods, &[code]);
+        self.clear_one_shot();
+        events
+    }
+
     /// Activates the currently focused key.
     pub fn press_focused(&mut self, now: Instant) -> Vec<(u16, bool)> {
         let (row, col) = self.focus;
         self.press_key(row, col, now)
     }
 
-    /// Moves gamepad focus across the active layout grid.
+    /// Moves gamepad focus across the active layout grid with wrap-around.
     ///
-    /// Horizontal movement steps by column (clamped to row bounds). Vertical
-    /// movement picks the key in the destination row whose horizontal center
-    /// (`center_units`) is closest to the current key's center.
+    /// Horizontal movement steps by column and wraps within the active row. Vertical
+    /// movement wraps across rows and picks the key in the destination row whose
+    /// horizontal center (`center_units`) is closest to the current key's center.
     pub fn move_focus(&mut self, dx: i32, dy: i32) {
         let layer_rows = rows(self.layer);
+        if layer_rows.is_empty() {
+            return;
+        }
         let (mut row, mut col) = self.focus;
 
         if dy != 0 {
-            let max_row = layer_rows.len().saturating_sub(1) as i32;
-            let target_row = (row as i32 + dy).clamp(0, max_row) as usize;
+            let row_count = layer_rows.len() as i32;
+            let target_row = (row as i32 + dy).rem_euclid(row_count) as usize;
             if target_row != row {
                 let cur_center = center_units(layer_rows[row], col).unwrap_or(0.0);
                 col = closest_col_by_center(layer_rows[target_row], cur_center);
@@ -218,8 +233,10 @@ impl OskState {
         }
 
         if dx != 0 {
-            let max_col = layer_rows[row].len().saturating_sub(1) as i32;
-            col = (col as i32 + dx).clamp(0, max_col) as usize;
+            let col_count = layer_rows[row].len() as i32;
+            if col_count > 0 {
+                col = (col as i32 + dx).rem_euclid(col_count) as usize;
+            }
         }
 
         self.focus = (row, col);
@@ -564,7 +581,7 @@ mod tests {
     }
 
     #[test]
-    fn move_focus_uses_horizontal_center_units() {
+    fn move_focus_uses_horizontal_center_units_and_wraps() {
         let mut state = OskState::new();
         // Start on Space in row 4: center is 12+13+13+12 + 23 = 73.0
         let (space_r, space_c) = find_key(Layer::Main, "space");
@@ -586,8 +603,13 @@ mod tests {
         state.move_focus(0, -1);
         assert_eq!(state.focused_key().id, "h");
 
-        // Moving right clamps at end of row
-        state.move_focus(100, 0);
+        // Moving right wraps around row 2 cleanly
+        let row2_len = rows(Layer::Main)[2].len();
+        state.set_focus(2, row2_len - 1);
+        assert_eq!(state.focused_key().id, "enter");
+        state.move_focus(1, 0);
+        assert_eq!(state.focused_key().id, "capslock");
+        state.move_focus(-1, 0);
         assert_eq!(state.focused_key().id, "enter");
 
         // Moving down from enter (center 139) -> row 3: up is 140..150 (center 145, dist 6) vs shift_r 122..140 (center 131, dist 8) -> lands on 'up'
@@ -598,8 +620,83 @@ mod tests {
         state.move_focus(0, 1);
         assert_eq!(state.focused_key().id, "right");
 
-        // Moving past bottom/right clamps cleanly
-        state.move_focus(1, 1);
+        // Moving down from bottom row wraps to top row preserving center-X (145 -> backspace center 140)
+        state.move_focus(0, 1);
+        assert_eq!(state.focused_key().id, "backspace");
+
+        // Moving up from top row wraps to bottom row preserving center-X:
+        // backspace center is 140.0; 'down' (135.0) and 'right' (145.0) tie at dist 5.0 -> first ('down') wins.
+        state.move_focus(0, -1);
+        assert_eq!(state.focused_key().id, "down");
+
+        // Moving right to 'right' and wrapping horizontally lands on 'esc'
+        state.move_focus(1, 0);
         assert_eq!(state.focused_key().id, "right");
+        state.move_focus(1, 0);
+        assert_eq!(state.focused_key().id, "esc");
+    }
+
+    #[test]
+    fn initial_focus_is_home_row_center_g() {
+        let state = OskState::new();
+        assert_eq!(state.focus(), (2, 5));
+        assert_eq!(state.focused_key().id, "g");
+    }
+
+    #[test]
+    fn press_direct_key_wraps_sticky_modifiers_and_clears_one_shot() {
+        let mut state = OskState::new();
+        let t0 = Instant::now();
+
+        // Plain direct key
+        assert_eq!(
+            state.press_direct_key(KEY_SPACE),
+            vec![(KEY_SPACE, true), (KEY_SPACE, false)]
+        );
+
+        // OneShot Shift wraps direct key and clears cleanly
+        state.tap_modifier(Modifier::Shift, t0);
+        assert_eq!(
+            state.press_direct_key(KEY_BACKSPACE),
+            vec![
+                (KEY_LEFTSHIFT, true),
+                (KEY_BACKSPACE, true),
+                (KEY_BACKSPACE, false),
+                (KEY_LEFTSHIFT, false),
+            ]
+        );
+        assert_eq!(state.mod_state(Modifier::Shift), ModState::Off);
+
+        // Locked Ctrl persists across direct key press, while OneShot Alt clears
+        state.tap_modifier(Modifier::Ctrl, t0);
+        state.tap_modifier(Modifier::Ctrl, t0 + Duration::from_millis(100));
+        state.tap_modifier(Modifier::Alt, t0 + Duration::from_millis(150));
+        assert_eq!(
+            state.press_direct_key(KEY_ENTER),
+            vec![
+                (KEY_LEFTCTRL, true),
+                (KEY_LEFTALT, true),
+                (KEY_ENTER, true),
+                (KEY_ENTER, false),
+                (KEY_LEFTALT, false),
+                (KEY_LEFTCTRL, false),
+            ]
+        );
+        assert_eq!(state.mod_state(Modifier::Ctrl), ModState::Locked);
+        assert_eq!(state.mod_state(Modifier::Alt), ModState::Off);
+    }
+
+    #[test]
+    fn toggle_layer_switches_and_clamps_focus() {
+        let mut state = OskState::new();
+        assert_eq!(state.layer(), Layer::Main);
+        state.set_focus(3, 12); // up in Main row 3 (13 keys)
+        state.toggle_layer();
+        assert_eq!(state.layer(), Layer::SymFn);
+        // SymFn row 3 has 8 keys -> clamped to index 7 ('sym_up')
+        assert_eq!(state.focus().0, 3);
+        assert_eq!(state.focus().1, rows(Layer::SymFn)[3].len() - 1);
+        state.toggle_layer();
+        assert_eq!(state.layer(), Layer::Main);
     }
 }

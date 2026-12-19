@@ -28,8 +28,10 @@ GlassKey is an on-demand on-screen keyboard designed for handheld PCs (such as t
 - **Real Kernel `/dev/uinput` Input + `fcitx5` Integration**
   - Keys are injected at the Linux evdev layer (`GlassKey Virtual Keyboard`, `ID_INPUT_KEYBOARD=1`), so input flows naturally into Wayland clients, XWayland, terminals, keyboard shortcuts, games, and **`fcitx5`**.
   - Built-in **`fcitx5` indicator & switcher pill** (`EN · US` / `VI · lotus`, etc.) over `org.fcitx.Fcitx.Controller1`—gracefully hidden when `fcitx5` is not installed.
-- **Touchscreen Ergonomics**
-  - **Press-and-hold auto-repeat** (`380 ms` initial delay, `55 ms` repeat interval, multi-touch safe) on `Backspace`, `Delete`, `Space`, and all arrow keys.
+- **SteamOS-Style Gamepad Typing & Touch Ergonomics**
+  - **Full controller support (`A / B / X / Y / LB / RB / LT / RT / Start / Select / D-Pad / Left Stick`):** Pure achromatic **Focus Mode C** cursor starts centered on `g`, glides smoothly with hold-to-repeat navigation (`320 ms` / `95 ms`), hides automatically on touch input, and snaps back on any controller press.
+  - **Zero input bleed into games:** Automatically acquires InputPlumber `InterceptMode = 2` (sharing ownership cleanly with `deckpaneld`, or via `glasskeyd`'s built-in fallback) and restores `InterceptMode` on close or crash. Automatically falls back to standard Linux `/dev/input/js*` on desktops and VMs without InputPlumber.
+  - **Press-and-hold auto-repeat** (`380 ms` initial delay, `55 ms` repeat interval, multi-touch safe) on `Backspace`, `Delete`, `Space`, arrows, and gamepad `X`/`Y`/`A`.
   - **Sticky modifiers** (`Shift`, `Ctrl`, `Alt`, `Super`): single tap for one-shot modifier, double-tap within `450 ms` to lock, slow second tap to cancel.
   - **Smart handheld monitor targeting (`--output handheld`):** automatically targets the built-in handheld panel (`eDP-*`, `DSI-*`, `LVDS-*`) even when an external monitor is connected, and falls back silently to the active output on desktops and VMs.
 - **Zero-RAM-When-Closed Lifecycle**
@@ -138,6 +140,20 @@ glasskey-ui [--toggle|--show|--hide] [--backend auto|layer-shell|floating] [--ou
 | `--output handheld\|active\|<connector>` | `handheld` *(default)* targets built-in panels (`eDP-*`, `DSI-*`, `LVDS-*`) and falls back silently to `active` on desktops/VMs. Pass a Wayland connector name (e.g. `DP-2`) to override. |
 | `--no-daemon` | Preview UI without connecting to `glasskeyd`. |
 
+### Gamepad Controls (SteamOS-Style)
+
+| Button | Action | Hold-to-Repeat |
+|---|---|---|
+| **D-Pad / Left Stick** | Navigate 2D key grid (smooth horizontal & vertical wrap, center-X preservation) | Yes (`320 ms` / `95 ms`) |
+| **`A`** *(South)* | Type / activate focused key | Yes *(on repeatable keys)* |
+| **`X`** *(West)* | Direct **Backspace (`⌫`)** | Yes (`380 ms` / `55 ms`) |
+| **`Y`** *(North)* | Direct **Space (`␣`)** | Yes (`380 ms` / `55 ms`) |
+| **`RT` / `Start`** | Direct **Enter (`↵`)** | No |
+| **`LT`** | Toggle **Shift** *(1 tap = one-shot, double-tap = lock)* | No |
+| **`LB` / `RB`** | Switch layer **`ABC` ↔ `SYM & Fn`** | No |
+| **`Select`** *(View)* | Cycle **`fcitx5`** input method (`EN` ↔ `VI · lotus`) | No |
+| **`B`** *(East)* | Close GlassKey (exits to 0 MB RAM) | No |
+
 ### Triggering GlassKey
 
 - **ROG Ally + DeckPanel:** **Long-press the Armoury Crate button** (or open DeckPanel → **Quick → Keyboard**) to toggle GlassKey open/closed.
@@ -152,7 +168,7 @@ glasskey-ui [--toggle|--show|--hide] [--backend auto|layer-shell|floating] [--ou
 ## Development & Testing
 
 ```bash
-# Run full workspace unit test suite (51 tests)
+# Run full workspace unit test suite (66 tests)
 cargo test --workspace
 
 # Strict Clippy lint check across all targets

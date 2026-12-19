@@ -1,4 +1,5 @@
 mod daemon;
+mod intercept;
 mod polkit;
 mod service;
 mod signals;
@@ -10,9 +11,10 @@ use std::{error::Error, future::Future, pin::Pin, sync::Arc};
 use daemon::DaemonInterface;
 use futures_util::future::select_all;
 use glasskey_ipc::{BUS_NAME, OBJECT_PATH};
+use intercept::{InputPlumberIntercept, NoopIntercept};
 use polkit::{AllowAllAuth, PolkitAuth};
 use service::Service;
-use traits::{AuthBackend, KeyDevice};
+use traits::{AuthBackend, InterceptBackend, KeyDevice};
 use uinput::{FakeKeyDevice, UinputKeyDevice};
 use zbus::Connection;
 
@@ -91,7 +93,12 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     } else {
         Box::new(UinputKeyDevice::new())
     };
-    let service = Arc::new(Service::new(auth, device));
+    let intercept: Box<dyn InterceptBackend> = if args.session_bus {
+        Box::new(NoopIntercept)
+    } else {
+        Box::new(InputPlumberIntercept::new(conn.clone()))
+    };
+    let service = Arc::new(Service::new(auth, device, intercept));
 
     let existing = conn
         .object_server()
@@ -118,6 +125,9 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
 
     if let Err(err) = service.shutdown() {
         eprintln!("glasskeyd: shutdown key release failed: {err}");
+    }
+    if let Err(err) = service.restore_intercept_on_shutdown().await {
+        eprintln!("glasskeyd: shutdown intercept restore failed: {err}");
     }
     Ok(())
 }

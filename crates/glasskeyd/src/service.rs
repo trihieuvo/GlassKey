@@ -9,7 +9,10 @@ use std::{
 
 use glasskey_core::is_supported_keycode;
 
-use crate::traits::{AuthBackend, KeyDevice};
+use crate::{
+    intercept::{INTERCEPT_ALL, normalize_saved_mode},
+    traits::{AuthBackend, InterceptBackend, KeyDevice},
+};
 
 #[derive(Debug)]
 pub enum ServiceError {
@@ -48,19 +51,34 @@ impl From<ServiceError> for zbus::fdo::Error {
     }
 }
 
-/// Validates and dispatches virtual keyboard sequences while tracking held keys per caller.
+#[derive(Debug, Default)]
+struct InterceptState {
+    owners: HashSet<String>,
+    saved_mode: Option<u32>,
+}
+
+/// Validates and dispatches virtual keyboard sequences while tracking held keys
+/// and InputPlumber intercept owners per caller.
 pub struct Service {
     auth: Box<dyn AuthBackend>,
     device: Box<dyn KeyDevice>,
+    intercept: Box<dyn InterceptBackend>,
     pressed_by_sender: Mutex<HashMap<String, Vec<u16>>>,
+    intercept_state: Mutex<InterceptState>,
 }
 
 impl Service {
-    pub fn new(auth: Box<dyn AuthBackend>, device: Box<dyn KeyDevice>) -> Self {
+    pub fn new(
+        auth: Box<dyn AuthBackend>,
+        device: Box<dyn KeyDevice>,
+        intercept: Box<dyn InterceptBackend>,
+    ) -> Self {
         Self {
             auth,
             device,
+            intercept,
             pressed_by_sender: Mutex::new(HashMap::new()),
+            intercept_state: Mutex::new(InterceptState::default()),
         }
     }
 
@@ -106,6 +124,102 @@ impl Service {
     pub async fn release_all(&self, sender: &str) -> Result<(), ServiceError> {
         self.ensure_authorized(sender).await?;
         self.release_every_held_key()?;
+        Ok(())
+    }
+
+    /// Reference-counted InputPlumber `InterceptMode` toggle gated by `io.github.glasskey.inject`.
+    pub async fn set_input_intercept(
+        &self,
+        sender: &str,
+        enabled: bool,
+    ) -> Result<(), ServiceError> {
+        self.ensure_authorized(sender).await?;
+        if enabled {
+            let need_read = {
+                let state = self
+                    .intercept_state
+                    .lock()
+                    .map_err(|_| io::Error::other("intercept-state lock poisoned"))?;
+                if state.owners.contains(sender) {
+                    return Ok(());
+                }
+                state.owners.is_empty()
+            };
+
+            let candidate_mode = if need_read {
+                Some(normalize_saved_mode(self.intercept.read_mode().await))
+            } else {
+                None
+            };
+
+            let should_enable = {
+                let mut state = self
+                    .intercept_state
+                    .lock()
+                    .map_err(|_| io::Error::other("intercept-state lock poisoned"))?;
+                if state.owners.contains(sender) {
+                    return Ok(());
+                }
+                let was_empty = state.owners.is_empty();
+                state.owners.insert(sender.to_owned());
+                if was_empty {
+                    state.saved_mode = Some(candidate_mode.unwrap_or(0));
+                }
+                was_empty
+            };
+
+            if should_enable && let Err(err) = self.intercept.set_mode(INTERCEPT_ALL).await {
+                let mut state = self
+                    .intercept_state
+                    .lock()
+                    .map_err(|_| io::Error::other("intercept-state lock poisoned"))?;
+                state.owners.remove(sender);
+                if state.owners.is_empty() {
+                    state.saved_mode = None;
+                }
+                return Err(ServiceError::Io(err));
+            }
+            Ok(())
+        } else {
+            self.release_intercept_for_sender(sender).await?;
+            Ok(())
+        }
+    }
+
+    /// Releases an intercept hold owned by `sender` and restores the saved mode
+    /// if `sender` was the last remaining owner.
+    pub async fn release_intercept_for_sender(&self, sender: &str) -> io::Result<()> {
+        let restore_mode = {
+            let mut state = self
+                .intercept_state
+                .lock()
+                .map_err(|_| io::Error::other("intercept-state lock poisoned"))?;
+            let removed = state.owners.remove(sender);
+            if removed && state.owners.is_empty() {
+                state.saved_mode.take()
+            } else {
+                None
+            }
+        };
+        if let Some(mode) = restore_mode {
+            self.intercept.set_mode(mode).await?;
+        }
+        Ok(())
+    }
+
+    /// Restores the saved InputPlumber `InterceptMode` on daemon shutdown if any owner remained.
+    pub async fn restore_intercept_on_shutdown(&self) -> io::Result<()> {
+        let restore_mode = {
+            let mut state = self
+                .intercept_state
+                .lock()
+                .map_err(|_| io::Error::other("intercept-state lock poisoned"))?;
+            state.owners.clear();
+            state.saved_mode.take()
+        };
+        if let Some(mode) = restore_mode {
+            self.intercept.set_mode(mode).await?;
+        }
         Ok(())
     }
 
@@ -213,13 +327,64 @@ mod tests {
         }
     }
 
+    struct RecordingIntercept {
+        current: Mutex<Option<u32>>,
+        writes: Mutex<Vec<u32>>,
+        fail_writes: Mutex<bool>,
+    }
+
+    impl RecordingIntercept {
+        fn new(initial: Option<u32>) -> Arc<Self> {
+            Arc::new(Self {
+                current: Mutex::new(initial),
+                writes: Mutex::new(Vec::new()),
+                fail_writes: Mutex::new(false),
+            })
+        }
+
+        fn writes(&self) -> Vec<u32> {
+            self.writes.lock().unwrap().clone()
+        }
+    }
+
+    struct SharedIntercept(Arc<RecordingIntercept>);
+
+    impl InterceptBackend for SharedIntercept {
+        fn read_mode<'a>(&'a self) -> BoxFuture<'a, Option<u32>> {
+            let mode = *self.0.current.lock().unwrap();
+            Box::pin(async move { mode })
+        }
+
+        fn set_mode<'a>(&'a self, mode: u32) -> BoxFuture<'a, io::Result<()>> {
+            let inner = self.0.clone();
+            Box::pin(async move {
+                if *inner.fail_writes.lock().unwrap() {
+                    return Err(io::Error::other("mock write failure"));
+                }
+                inner.writes.lock().unwrap().push(mode);
+                *inner.current.lock().unwrap() = Some(mode);
+                Ok(())
+            })
+        }
+    }
+
     fn make_service(allowed: bool) -> (Service, Arc<RecordingDevice>) {
+        let (service, recorder, _intercept) = make_service_with_intercept(allowed, Some(0));
+        (service, recorder)
+    }
+
+    fn make_service_with_intercept(
+        allowed: bool,
+        initial_mode: Option<u32>,
+    ) -> (Service, Arc<RecordingDevice>, Arc<RecordingIntercept>) {
         let recorder = Arc::new(RecordingDevice::default());
+        let intercept = RecordingIntercept::new(initial_mode);
         let service = Service::new(
             Box::new(FixedAuth(allowed)),
             Box::new(SharedDevice(recorder.clone())),
+            Box::new(SharedIntercept(intercept.clone())),
         );
-        (service, recorder)
+        (service, recorder, intercept)
     }
 
     #[test]
@@ -312,5 +477,68 @@ mod tests {
         zbus::block_on(service.key_sequence(":1.4", vec![(KEY_LEFTSHIFT, true)])).unwrap();
         service.shutdown().unwrap();
         assert_eq!(recorder.flat().last(), Some(&(KEY_LEFTSHIFT, false)));
+    }
+
+    #[test]
+    fn intercept_denies_unauthorized_callers() {
+        let (service, _rec, intercept) = make_service_with_intercept(false, Some(1));
+        let err = zbus::block_on(service.set_input_intercept(":1.10", true)).unwrap_err();
+        assert!(matches!(err, ServiceError::AccessDenied(_)));
+        let err = zbus::block_on(service.set_input_intercept(":1.10", false)).unwrap_err();
+        assert!(matches!(err, ServiceError::AccessDenied(_)));
+        assert!(intercept.writes().is_empty());
+    }
+
+    #[test]
+    fn intercept_refcounts_owners_and_restores_saved_mode() {
+        let (service, _rec, intercept) = make_service_with_intercept(true, Some(1));
+
+        // First owner saves mode 1 and switches to ALL (2).
+        zbus::block_on(service.set_input_intercept(":1.1", true)).unwrap();
+        assert_eq!(intercept.writes(), vec![INTERCEPT_ALL]);
+
+        // Duplicate acquire from same owner is a no-op.
+        zbus::block_on(service.set_input_intercept(":1.1", true)).unwrap();
+        assert_eq!(intercept.writes(), vec![INTERCEPT_ALL]);
+
+        // Second owner increments refcount without re-writing mode.
+        zbus::block_on(service.set_input_intercept(":1.2", true)).unwrap();
+        assert_eq!(intercept.writes(), vec![INTERCEPT_ALL]);
+
+        // Releasing first owner keeps ALL (2) active because :1.2 still holds it.
+        zbus::block_on(service.set_input_intercept(":1.1", false)).unwrap();
+        assert_eq!(intercept.writes(), vec![INTERCEPT_ALL]);
+
+        // Disconnecting last owner restores saved mode (1).
+        zbus::block_on(service.release_intercept_for_sender(":1.2")).unwrap();
+        assert_eq!(intercept.writes(), vec![INTERCEPT_ALL, 1]);
+
+        // Disconnecting unknown owner is a no-op.
+        zbus::block_on(service.release_intercept_for_sender(":1.99")).unwrap();
+        assert_eq!(intercept.writes(), vec![INTERCEPT_ALL, 1]);
+    }
+
+    #[test]
+    fn intercept_defaults_unreadable_mode_to_zero_and_restores_on_shutdown() {
+        let (service, _rec, intercept) = make_service_with_intercept(true, None);
+        zbus::block_on(service.set_input_intercept(":1.5", true)).unwrap();
+        assert_eq!(intercept.writes(), vec![INTERCEPT_ALL]);
+
+        zbus::block_on(service.restore_intercept_on_shutdown()).unwrap();
+        assert_eq!(intercept.writes(), vec![INTERCEPT_ALL, 0]);
+    }
+
+    #[test]
+    fn intercept_rolls_back_owner_if_initial_write_fails() {
+        let (service, _rec, intercept) = make_service_with_intercept(true, Some(1));
+        *intercept.fail_writes.lock().unwrap() = true;
+        let err = zbus::block_on(service.set_input_intercept(":1.7", true)).unwrap_err();
+        assert!(matches!(err, ServiceError::Io(_)));
+
+        // Owner was rolled back, so a subsequent success acquires cleanly and restores mode 1.
+        *intercept.fail_writes.lock().unwrap() = false;
+        zbus::block_on(service.set_input_intercept(":1.7", true)).unwrap();
+        zbus::block_on(service.set_input_intercept(":1.7", false)).unwrap();
+        assert_eq!(intercept.writes(), vec![INTERCEPT_ALL, 1]);
     }
 }

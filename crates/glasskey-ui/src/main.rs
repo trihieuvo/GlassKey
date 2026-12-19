@@ -1,5 +1,6 @@
 mod cli;
 mod fcitx;
+mod gamepad;
 mod icons;
 mod io;
 mod layer_host;

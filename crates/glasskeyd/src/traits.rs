@@ -13,3 +13,11 @@ pub trait AuthBackend: Send + Sync {
 pub trait KeyDevice: Send + Sync {
     fn emit_events(&self, events: &[(u16, bool)]) -> io::Result<()>;
 }
+
+/// Manages InputPlumber `CompositeDevice0.InterceptMode` fallback state.
+pub trait InterceptBackend: Send + Sync {
+    /// Reads the current `InterceptMode`, returning `None` if InputPlumber is absent or unreadable.
+    fn read_mode<'a>(&'a self) -> BoxFuture<'a, Option<u32>>;
+    /// Writes `InterceptMode`, returning `Ok(())` gracefully if InputPlumber is absent.
+    fn set_mode<'a>(&'a self, mode: u32) -> BoxFuture<'a, io::Result<()>>;
+}

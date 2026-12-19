@@ -16,6 +16,7 @@ use zbus::Connection;
 
 use crate::{
     fcitx,
+    gamepad::{self, DECKPANEL_BUS, DECKPANEL_OBJECT_PATH, DeckPanelDaemonProxy, StopSignal},
     message::{DaemonStatus, Message},
     single::UiControl,
 };
@@ -25,9 +26,24 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 #[derive(Debug)]
 pub enum IoCommand {
     KeySequence(Vec<(u16, bool)>),
+    AcquireIntercept,
+    ReleaseIntercept,
     FcitxRefresh,
     FcitxCycle,
     Shutdown { done: mpsc::Sender<()> },
+}
+
+#[derive(Debug)]
+enum InterceptOwner {
+    None,
+    DeckPanel(DeckPanelDaemonProxy<'static>),
+    GlassKeyd,
+}
+
+impl InterceptOwner {
+    fn is_active(&self) -> bool {
+        !matches!(self, Self::None)
+    }
 }
 
 #[derive(Clone)]
@@ -75,24 +91,43 @@ struct SharedState {
     ui_rx: Mutex<Option<UnboundedReceiver<Message>>>,
     ui_tx: UnboundedSender<Message>,
     handle: IoHandle,
+    pad_stop: Arc<StopSignal>,
+}
+
+impl Drop for SharedState {
+    fn drop(&mut self) {
+        self.pad_stop.stop();
+        self.handle.shutdown_sync();
+    }
 }
 
 static SHARED: OnceLock<SharedState> = OnceLock::new();
 
-/// Initializes the background IPC worker once at startup.
+/// Initializes the background IPC worker and gamepad listener once at startup.
 pub fn init(no_daemon: bool, control: Arc<UiControl>) -> IoHandle {
     let state = SHARED.get_or_init(|| {
         let (ui_tx, ui_rx) = unbounded();
         let (cmd_tx, cmd_rx) = unbounded();
-        let handle = IoHandle { tx: cmd_tx };
+        let handle = IoHandle {
+            tx: cmd_tx.clone(),
+        };
+        let pad_stop = Arc::new(StopSignal::new());
 
         let worker_ui_tx = ui_tx.clone();
+        let worker_pad_stop = pad_stop.clone();
         let worker_no_daemon = no_daemon;
         let _ = thread::Builder::new()
             .name("glasskey-io".to_owned())
             .spawn(move || {
-                zbus::block_on(worker_loop(worker_no_daemon, cmd_rx, worker_ui_tx));
+                zbus::block_on(worker_loop(
+                    worker_no_daemon,
+                    cmd_rx,
+                    worker_ui_tx,
+                    worker_pad_stop,
+                ));
             });
+
+        gamepad::spawn_listener(ui_tx.clone(), cmd_tx, pad_stop.clone());
 
         SharedState {
             no_daemon,
@@ -100,6 +135,7 @@ pub fn init(no_daemon: bool, control: Arc<UiControl>) -> IoHandle {
             ui_rx: Mutex::new(Some(ui_rx)),
             ui_tx,
             handle,
+            pad_stop,
         }
     });
     state.handle.clone()
@@ -115,6 +151,7 @@ pub fn is_no_daemon() -> bool {
 
 pub fn shutdown_sync() {
     if let Some(state) = SHARED.get() {
+        state.pad_stop.stop();
         state.handle.shutdown_sync();
     }
 }
@@ -140,9 +177,11 @@ async fn worker_loop(
     no_daemon: bool,
     mut cmd_rx: UnboundedReceiver<IoCommand>,
     ui_tx: UnboundedSender<Message>,
+    pad_stop: Arc<StopSignal>,
 ) {
     let mut daemon_conn: Option<DaemonProxy<'static>> = None;
     let mut last_status: Option<DaemonStatus> = None;
+    let mut intercept_owner = InterceptOwner::None;
 
     if no_daemon {
         emit_status(&ui_tx, &mut last_status, DaemonStatus::Preview);
@@ -198,6 +237,19 @@ async fn worker_loop(
                     }
                 }
             }
+            IoCommand::AcquireIntercept => {
+                if no_daemon || intercept_owner.is_active() {
+                    continue;
+                }
+                intercept_owner =
+                    acquire_intercept(&mut daemon_conn, &ui_tx, &mut last_status).await;
+            }
+            IoCommand::ReleaseIntercept => {
+                if !no_daemon && intercept_owner.is_active() {
+                    let owner = std::mem::replace(&mut intercept_owner, InterceptOwner::None);
+                    release_intercept(owner, &mut daemon_conn).await;
+                }
+            }
             IoCommand::FcitxRefresh => {
                 if session_conn.is_none() {
                     session_conn = Connection::session().await.ok();
@@ -221,7 +273,12 @@ async fn worker_loop(
                 let _ = ui_tx.unbounded_send(Message::FcitxChanged(info));
             }
             IoCommand::Shutdown { done } => {
+                pad_stop.stop();
                 if !no_daemon {
+                    if intercept_owner.is_active() {
+                        let owner = std::mem::replace(&mut intercept_owner, InterceptOwner::None);
+                        release_intercept(owner, &mut daemon_conn).await;
+                    }
                     if daemon_conn.is_none()
                         && let Ok(proxy) = connect_daemon().await
                     {
@@ -233,6 +290,80 @@ async fn worker_loop(
                 }
                 let _ = done.send(());
                 break;
+            }
+        }
+    }
+}
+
+async fn acquire_intercept(
+    daemon_conn: &mut Option<DaemonProxy<'static>>,
+    ui_tx: &UnboundedSender<Message>,
+    last_status: &mut Option<DaemonStatus>,
+) -> InterceptOwner {
+    // 1. Prefer DeckPanel's daemon so intercept ownership is shared cleanly.
+    // Reuse daemon_conn's system connection when available; either way, retain the
+    // proxy in InterceptOwner::DeckPanel so its D-Bus unique sender name stays alive
+    // until release_intercept() runs (avoiding NameOwnerChanged premature cleanup).
+    let system_conn = match daemon_conn
+        .as_ref()
+        .map(|proxy| proxy.inner().connection().clone())
+    {
+        Some(conn) => Ok(conn),
+        None => Connection::system().await,
+    };
+    if let Ok(conn) = system_conn
+        && let Ok(dbus) = zbus::fdo::DBusProxy::new(&conn).await
+        && let Ok(name) = zbus::names::BusName::try_from(DECKPANEL_BUS)
+        && dbus.name_has_owner(name).await.unwrap_or(false)
+        && let Ok(proxy) = DeckPanelDaemonProxy::builder(&conn)
+            .destination(DECKPANEL_BUS)
+            .path(DECKPANEL_OBJECT_PATH)
+            .build()
+            .await
+        && proxy.set_input_intercept(true).await.is_ok()
+    {
+        return InterceptOwner::DeckPanel(proxy);
+    }
+
+    // 2. Fall back to glasskeyd's own reference-counted InputPlumber intercept.
+    if daemon_conn.is_none() {
+        match connect_daemon().await {
+            Ok(proxy) => {
+                *daemon_conn = Some(proxy);
+                emit_status(ui_tx, last_status, DaemonStatus::Online);
+            }
+            Err(err) => {
+                emit_status(ui_tx, last_status, DaemonStatus::Offline(err));
+                return InterceptOwner::None;
+            }
+        }
+    }
+    if let Some(proxy) = daemon_conn.as_ref()
+        && proxy.set_input_intercept(true).await.is_ok()
+    {
+        return InterceptOwner::GlassKeyd;
+    }
+    InterceptOwner::None
+}
+
+async fn release_intercept(
+    owner: InterceptOwner,
+    daemon_conn: &mut Option<DaemonProxy<'static>>,
+) {
+    match owner {
+        InterceptOwner::None => {}
+        InterceptOwner::DeckPanel(proxy) => {
+            let _ = proxy.set_input_intercept(false).await;
+            drop(proxy);
+        }
+        InterceptOwner::GlassKeyd => {
+            if daemon_conn.is_none()
+                && let Ok(proxy) = connect_daemon().await
+            {
+                *daemon_conn = Some(proxy);
+            }
+            if let Some(proxy) = daemon_conn.as_ref() {
+                let _ = proxy.set_input_intercept(false).await;
             }
         }
     }

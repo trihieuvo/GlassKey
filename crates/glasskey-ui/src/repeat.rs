@@ -18,12 +18,16 @@ use glasskey_core::{
     },
 };
 
-use crate::message::Message;
+use crate::{gamepad::Direction, message::Message};
 
 /// Delay before the first repeated keystroke after press.
 pub const INITIAL_DELAY: Duration = Duration::from_millis(380);
 /// Interval between subsequent repeated keystrokes while held.
 pub const REPEAT_INTERVAL: Duration = Duration::from_millis(55);
+/// Delay before the first repeated gamepad navigation step.
+pub const NAV_INITIAL_DELAY: Duration = Duration::from_millis(320);
+/// Interval between subsequent repeated gamepad navigation steps while held.
+pub const NAV_REPEAT_INTERVAL: Duration = Duration::from_millis(95);
 
 /// Identifies which pointer or touch finger initiated a key press so multi-touch
 /// taps on other keys do not cancel an active hold.
@@ -33,14 +37,37 @@ pub enum PointerSource {
     Touch(u64),
 }
 
-/// Snapshot of the currently repeating key.
+/// Identifies what initiated an auto-repeat hold so releases only cancel their own hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RepeatSource {
+    Pointer(PointerSource),
+    PadAccept,
+    PadDirect(u16),
+    PadNav(Direction),
+}
+
+/// Action emitted on each repeat timer tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepeatTarget {
+    /// Activates `(row, col)` on `layer` (touch/mouse or gamepad `A`).
+    GridKey {
+        layer: Layer,
+        row: usize,
+        col: usize,
+    },
+    /// Emits a direct evdev keycode with active sticky modifiers (gamepad `X`/`Y`).
+    DirectKey(u16),
+    /// Moves the gamepad focus cursor one step in `Direction`.
+    Nav(Direction),
+}
+
+/// Snapshot of the currently repeating action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActiveRepeat {
     pub generation: u64,
-    pub layer: Layer,
-    pub row: usize,
-    pub col: usize,
-    pub source: PointerSource,
+    pub target: RepeatTarget,
+    pub source: RepeatSource,
+    pub interval: Duration,
     pub next_fire: Instant,
 }
 
@@ -72,7 +99,7 @@ impl RepeatState {
         Self::default()
     }
 
-    /// Starts repeating `(row, col)` on `layer` from `source`, returning a new generation token.
+    /// Starts repeating `(row, col)` on `layer` from a pointer/touch `source`.
     pub fn start(
         &mut self,
         layer: Layer,
@@ -81,15 +108,64 @@ impl RepeatState {
         source: PointerSource,
         now: Instant,
     ) -> u64 {
+        self.start_target(
+            RepeatTarget::GridKey { layer, row, col },
+            RepeatSource::Pointer(source),
+            INITIAL_DELAY,
+            REPEAT_INTERVAL,
+            now,
+        )
+    }
+
+    /// Starts repeating the focused key `(row, col)` on `layer` from gamepad `A`.
+    pub fn start_pad_key(&mut self, layer: Layer, row: usize, col: usize, now: Instant) -> u64 {
+        self.start_target(
+            RepeatTarget::GridKey { layer, row, col },
+            RepeatSource::PadAccept,
+            INITIAL_DELAY,
+            REPEAT_INTERVAL,
+            now,
+        )
+    }
+
+    /// Starts repeating a direct evdev keycode (e.g., Backspace `X` or Space `Y`).
+    pub fn start_direct_key(&mut self, code: u16, now: Instant) -> u64 {
+        self.start_target(
+            RepeatTarget::DirectKey(code),
+            RepeatSource::PadDirect(code),
+            INITIAL_DELAY,
+            REPEAT_INTERVAL,
+            now,
+        )
+    }
+
+    /// Starts repeating gamepad focus navigation (`320 ms` delay, `95 ms` interval).
+    pub fn start_nav(&mut self, dir: Direction, now: Instant) -> u64 {
+        self.start_target(
+            RepeatTarget::Nav(dir),
+            RepeatSource::PadNav(dir),
+            NAV_INITIAL_DELAY,
+            NAV_REPEAT_INTERVAL,
+            now,
+        )
+    }
+
+    fn start_target(
+        &mut self,
+        target: RepeatTarget,
+        source: RepeatSource,
+        initial_delay: Duration,
+        interval: Duration,
+        now: Instant,
+    ) -> u64 {
         self.next_generation = self.next_generation.wrapping_add(1).max(1);
         let generation = self.next_generation;
         self.active = Some(ActiveRepeat {
             generation,
-            layer,
-            row,
-            col,
+            target,
             source,
-            next_fire: now + INITIAL_DELAY,
+            interval,
+            next_fire: now + initial_delay,
         });
         generation
     }
@@ -99,8 +175,13 @@ impl RepeatState {
         self.active.take().is_some()
     }
 
-    /// Stops repeat only if it was started by `source`. Returns `true` if stopped.
+    /// Stops repeat only if it was started by pointer/touch `source`. Returns `true` if stopped.
     pub fn stop_for_source(&mut self, source: PointerSource) -> bool {
+        self.stop_for_repeat_source(RepeatSource::Pointer(source))
+    }
+
+    /// Stops repeat only if it was started by `source`. Returns `true` if stopped.
+    pub fn stop_for_repeat_source(&mut self, source: RepeatSource) -> bool {
         if self.active.is_some_and(|a| a.source == source) {
             self.active = None;
             true
@@ -120,15 +201,15 @@ impl RepeatState {
 
     /// Validates a timer tick for `generation` at `now`.
     ///
-    /// Returns `Some((layer, row, col))` and schedules the next fire at `now + REPEAT_INTERVAL`
+    /// Returns `Some(target)` and schedules the next fire at `now + active.interval`
     /// when `generation` matches the active hold and its deadline has elapsed.
-    pub fn poll(&mut self, generation: u64, now: Instant) -> Option<(Layer, usize, usize)> {
+    pub fn poll(&mut self, generation: u64, now: Instant) -> Option<RepeatTarget> {
         let active = self.active.as_mut()?;
         if active.generation != generation || now < active.next_fire {
             return None;
         }
-        active.next_fire = now + REPEAT_INTERVAL;
-        Some((active.layer, active.row, active.col))
+        active.next_fire = now + active.interval;
+        Some(active.target)
     }
 }
 
@@ -136,6 +217,7 @@ impl RepeatState {
 struct RepeatSpec {
     generation: u64,
     first_fire: Instant,
+    interval: Duration,
 }
 
 /// Returns an idle subscription when no key is held, or a cancelable timer
@@ -147,6 +229,7 @@ pub fn subscription(active: Option<ActiveRepeat>) -> iced::Subscription<Message>
     let spec = RepeatSpec {
         generation: active.generation,
         first_fire: active.next_fire,
+        interval: active.interval,
     };
     iced::Subscription::run_with(spec, repeat_stream)
 }
@@ -183,6 +266,7 @@ impl Stream for RepeatStream {
 fn repeat_stream(spec: &RepeatSpec) -> RepeatStream {
     let generation = spec.generation;
     let first_fire = spec.first_fire;
+    let interval = spec.interval;
     let (tx, rx) = unbounded();
     let cancel_state = Arc::new((Mutex::new(false), Condvar::new()));
     let worker_cancel = cancel_state.clone();
@@ -216,7 +300,7 @@ fn repeat_stream(spec: &RepeatSpec) -> RepeatStream {
                 if tx.unbounded_send(generation).is_err() {
                     return;
                 }
-                deadline = Instant::now() + REPEAT_INTERVAL;
+                deadline = Instant::now() + interval;
             }
         });
 
@@ -292,28 +376,31 @@ mod tests {
         let token = state.start(Layer::Main, 0, 13, PointerSource::Touch(7), t0);
         assert!(state.is_active());
 
+        let expected = RepeatTarget::GridKey {
+            layer: Layer::Main,
+            row: 0,
+            col: 13,
+        };
+
         // Too early before initial delay.
         assert_eq!(state.poll(token, t0 + Duration::from_millis(379)), None);
 
         // First repeat fires at exactly 380 ms.
         let t1 = t0 + Duration::from_millis(380);
-        assert_eq!(state.poll(token, t1), Some((Layer::Main, 0, 13)));
+        assert_eq!(state.poll(token, t1), Some(expected));
 
         // Too early before repeat interval.
         assert_eq!(state.poll(token, t1 + Duration::from_millis(54)), None);
 
         // Next repeat fires at +55 ms.
         let t2 = t1 + Duration::from_millis(55);
-        assert_eq!(state.poll(token, t2), Some((Layer::Main, 0, 13)));
+        assert_eq!(state.poll(token, t2), Some(expected));
 
         // A delayed tick emits once and resets next_fire to now + 55 ms (no burst catch-up).
         let t3 = t2 + Duration::from_millis(300);
-        assert_eq!(state.poll(token, t3), Some((Layer::Main, 0, 13)));
+        assert_eq!(state.poll(token, t3), Some(expected));
         assert_eq!(state.poll(token, t3 + Duration::from_millis(1)), None);
-        assert_eq!(
-            state.poll(token, t3 + Duration::from_millis(55)),
-            Some((Layer::Main, 0, 13))
-        );
+        assert_eq!(state.poll(token, t3 + Duration::from_millis(55)), Some(expected));
     }
 
     #[test]
@@ -333,7 +420,11 @@ mod tests {
         assert_eq!(state.poll(gen1, t0 + Duration::from_secs(1)), None);
         assert_eq!(
             state.poll(gen2, t0 + INITIAL_DELAY),
-            Some((Layer::SymFn, 0, 13))
+            Some(RepeatTarget::GridKey {
+                layer: Layer::SymFn,
+                row: 0,
+                col: 13,
+            })
         );
 
         // Matching release stops repeat immediately.
@@ -345,6 +436,66 @@ mod tests {
         let _gen3 = state.start(Layer::Main, 4, 4, PointerSource::Touch(9), t0);
         assert!(state.stop());
         assert!(!state.stop());
+        assert!(!state.is_active());
+    }
+
+    #[test]
+    fn gamepad_nav_direct_and_focused_key_repeats() {
+        assert_eq!(NAV_INITIAL_DELAY, Duration::from_millis(320));
+        assert_eq!(NAV_REPEAT_INTERVAL, Duration::from_millis(95));
+
+        let mut state = RepeatState::new();
+        let t0 = Instant::now();
+
+        // Gamepad navigation uses 320 ms / 95 ms.
+        let nav_gen = state.start_nav(Direction::Right, t0);
+        assert_eq!(state.poll(nav_gen, t0 + Duration::from_millis(319)), None);
+        let t1 = t0 + Duration::from_millis(320);
+        assert_eq!(state.poll(nav_gen, t1), Some(RepeatTarget::Nav(Direction::Right)));
+        assert_eq!(state.poll(nav_gen, t1 + Duration::from_millis(94)), None);
+        assert_eq!(
+            state.poll(nav_gen, t1 + Duration::from_millis(95)),
+            Some(RepeatTarget::Nav(Direction::Right))
+        );
+        // Releasing a different direction does not stop Right.
+        assert!(!state.stop_for_repeat_source(RepeatSource::PadNav(Direction::Left)));
+        assert!(state.stop_for_repeat_source(RepeatSource::PadNav(Direction::Right)));
+        assert!(!state.is_active());
+
+        // Direct Backspace uses 380 ms / 55 ms.
+        let bs_gen = state.start_direct_key(KEY_BACKSPACE, t0);
+        assert_eq!(state.poll(bs_gen, t0 + Duration::from_millis(379)), None);
+        assert_eq!(
+            state.poll(bs_gen, t0 + Duration::from_millis(380)),
+            Some(RepeatTarget::DirectKey(KEY_BACKSPACE))
+        );
+        assert_eq!(
+            state.poll(bs_gen, t0 + Duration::from_millis(435)),
+            Some(RepeatTarget::DirectKey(KEY_BACKSPACE))
+        );
+        assert!(state.stop_for_repeat_source(RepeatSource::PadDirect(KEY_BACKSPACE)));
+        assert!(!state.is_active());
+
+        // Direct Space stops only on Space release.
+        let sp_gen = state.start_direct_key(KEY_SPACE, t0);
+        assert!(!state.stop_for_repeat_source(RepeatSource::PadDirect(KEY_BACKSPACE)));
+        assert_eq!(
+            state.poll(sp_gen, t0 + INITIAL_DELAY),
+            Some(RepeatTarget::DirectKey(KEY_SPACE))
+        );
+        assert!(state.stop_for_repeat_source(RepeatSource::PadDirect(KEY_SPACE)));
+
+        // Gamepad focused key (A).
+        let pad_a_gen = state.start_pad_key(Layer::Main, 4, 4, t0);
+        assert_eq!(
+            state.poll(pad_a_gen, t0 + INITIAL_DELAY),
+            Some(RepeatTarget::GridKey {
+                layer: Layer::Main,
+                row: 4,
+                col: 4,
+            })
+        );
+        assert!(state.stop_for_repeat_source(RepeatSource::PadAccept));
         assert!(!state.is_active());
     }
 }

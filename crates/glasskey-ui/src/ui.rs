@@ -2,7 +2,11 @@
 
 use std::time::Instant;
 
-use glasskey_core::{KeyDef, KeyKind, Layer, ModState, Modifier, OskState, layout::rows};
+use glasskey_core::{
+    KeyDef, KeyKind, Layer, ModState, Modifier, OskState,
+    keymap::{KEY_BACKSPACE, KEY_ENTER, KEY_SPACE},
+    layout::rows,
+};
 use iced::{
     Alignment, Color, Element, Font, Length, Padding, Task, Theme, font,
     widget::{button, column, container, row, stack, text},
@@ -10,12 +14,13 @@ use iced::{
 
 use crate::{
     cli::OutputTarget,
+    gamepad::PadAction,
     icons,
     io::{self, IoHandle},
     layer_host,
     message::{DaemonStatus, ImInfo, Message, RenderCaps},
-    repeat::{self, PointerSource, RepeatState},
-    theme::{self, KeyStyleKind},
+    repeat::{self, PointerSource, RepeatSource, RepeatState, RepeatTarget},
+    theme::{self, KeyStyleKind, KeyVisual},
 };
 
 const FONT_MEDIUM: Font = Font {
@@ -39,6 +44,7 @@ pub struct GlassKeyUi {
     render_caps: RenderCaps,
     io: Option<IoHandle>,
     layer_shell_mode: bool,
+    gamepad_focus_visible: bool,
 }
 
 impl GlassKeyUi {
@@ -59,6 +65,7 @@ impl GlassKeyUi {
             },
             io: io::handle(),
             layer_shell_mode,
+            gamepad_focus_visible: false,
         }
     }
 
@@ -80,13 +87,24 @@ fn emit_key(ui: &mut GlassKeyUi, row: usize, col: usize, now: Instant) {
     }
 }
 
+fn emit_direct_key(ui: &mut GlassKeyUi, code: u16) {
+    let events = ui.osk.press_direct_key(code);
+    if !events.is_empty()
+        && let Some(io) = ui.io.as_ref()
+    {
+        io.send_keys(events);
+    }
+}
+
 fn update(ui: &mut GlassKeyUi, message: Message) -> Task<Message> {
     match message {
         Message::KeyPressed(r, c) => {
+            ui.gamepad_focus_visible = false;
             emit_key(ui, r, c, Instant::now());
             Task::none()
         }
         Message::RepeatKeyDown(r, c, source) => {
+            ui.gamepad_focus_visible = false;
             let now = Instant::now();
             ui.repeat.start(ui.osk.layer(), r, c, source, now);
             emit_key(ui, r, c, now);
@@ -94,11 +112,22 @@ fn update(ui: &mut GlassKeyUi, message: Message) -> Task<Message> {
         }
         Message::RepeatTick(generation) => {
             let now = Instant::now();
-            if let Some((layer, r, c)) = ui.repeat.poll(generation, now) {
-                if layer == ui.osk.layer() {
-                    emit_key(ui, r, c, now);
-                } else {
-                    ui.repeat.stop();
+            if let Some(target) = ui.repeat.poll(generation, now) {
+                match target {
+                    RepeatTarget::GridKey { layer, row, col } => {
+                        if layer == ui.osk.layer() {
+                            emit_key(ui, row, col, now);
+                        } else {
+                            ui.repeat.stop();
+                        }
+                    }
+                    RepeatTarget::DirectKey(code) => {
+                        emit_direct_key(ui, code);
+                    }
+                    RepeatTarget::Nav(dir) => {
+                        let (dx, dy) = dir.delta();
+                        ui.osk.move_focus(dx, dy);
+                    }
                 }
             }
             Task::none()
@@ -119,6 +148,87 @@ fn update(ui: &mut GlassKeyUi, message: Message) -> Task<Message> {
         Message::CycleInputMethod => {
             if let Some(io) = ui.io.as_ref() {
                 io.cycle_im();
+            }
+            Task::none()
+        }
+        Message::GamepadConnected(connected) => {
+            ui.gamepad_focus_visible = connected;
+            if !connected {
+                ui.repeat.stop();
+            }
+            Task::none()
+        }
+        Message::PadDown(action) => {
+            ui.gamepad_focus_visible = true;
+            let now = Instant::now();
+            match action {
+                PadAction::Nav(dir) => {
+                    let (dx, dy) = dir.delta();
+                    ui.osk.move_focus(dx, dy);
+                    ui.repeat.start_nav(dir, now);
+                }
+                PadAction::Accept => {
+                    let (r, c) = ui.osk.focus();
+                    let layer_before = ui.osk.layer();
+                    let repeatable = repeat::is_repeatable(ui.osk.focused_key());
+                    emit_key(ui, r, c, now);
+                    if ui.osk.layer() != layer_before {
+                        ui.repeat.stop();
+                    } else if repeatable {
+                        ui.repeat.start_pad_key(layer_before, r, c, now);
+                    }
+                }
+                PadAction::Backspace => {
+                    emit_direct_key(ui, KEY_BACKSPACE);
+                    ui.repeat.start_direct_key(KEY_BACKSPACE, now);
+                }
+                PadAction::Space => {
+                    emit_direct_key(ui, KEY_SPACE);
+                    ui.repeat.start_direct_key(KEY_SPACE, now);
+                }
+                PadAction::Close => {
+                    return update(ui, Message::CloseRequested);
+                }
+                PadAction::Enter => {
+                    emit_direct_key(ui, KEY_ENTER);
+                }
+                PadAction::Shift => {
+                    ui.osk.tap_modifier(Modifier::Shift, now);
+                }
+                PadAction::LayerPrev | PadAction::LayerNext => {
+                    ui.repeat.stop();
+                    ui.osk.toggle_layer();
+                }
+                PadAction::CycleIm => {
+                    if let Some(io) = ui.io.as_ref() {
+                        io.cycle_im();
+                    }
+                }
+            }
+            Task::none()
+        }
+        Message::PadUp(action) => {
+            match action {
+                PadAction::Nav(dir) => {
+                    ui.repeat.stop_for_repeat_source(RepeatSource::PadNav(dir));
+                }
+                PadAction::Accept => {
+                    ui.repeat.stop_for_repeat_source(RepeatSource::PadAccept);
+                }
+                PadAction::Backspace => {
+                    ui.repeat
+                        .stop_for_repeat_source(RepeatSource::PadDirect(KEY_BACKSPACE));
+                }
+                PadAction::Space => {
+                    ui.repeat
+                        .stop_for_repeat_source(RepeatSource::PadDirect(KEY_SPACE));
+                }
+                PadAction::Close
+                | PadAction::Enter
+                | PadAction::Shift
+                | PadAction::LayerPrev
+                | PadAction::LayerNext
+                | PadAction::CycleIm => {}
             }
             Task::none()
         }
@@ -244,22 +354,22 @@ fn view(ui: &GlassKeyUi) -> Element<'_, Message> {
 fn utility_bar(ui: &GlassKeyUi) -> Element<'_, Message> {
     // Left slot: subtle GlassKey brand + Fcitx5 IM switcher + compact offline/preview banner
     let brand = text("GlassKey")
-        .size(12.5)
+        .size(12.0)
         .font(FONT_SEMIBOLD)
         .color(theme::TEXT_MUTED);
 
-    let mut left = row![brand].spacing(8.0).align_y(Alignment::Center);
+    let mut left = row![brand].spacing(6.0).align_y(Alignment::Center);
 
     if let Some(im) = ui.im.as_ref() {
         let im_btn = button(
             row![
-                icons::globe_icon(13.0, theme::TEXT_SECONDARY),
-                text(&im.label).size(12.0).font(FONT_MEDIUM),
+                icons::globe_icon(12.5, theme::TEXT_SECONDARY),
+                text(&im.label).size(11.5).font(FONT_MEDIUM),
             ]
-            .spacing(5.0)
+            .spacing(4.0)
             .align_y(Alignment::Center),
         )
-        .padding([4.0, 9.0])
+        .padding([3.5, 8.0])
         .style(theme::utility_pill_style(false))
         .on_press(Message::CycleInputMethod);
         left = left.push(im_btn);
@@ -267,38 +377,42 @@ fn utility_bar(ui: &GlassKeyUi) -> Element<'_, Message> {
 
     match &ui.daemon_status {
         DaemonStatus::Offline(_) => {
-            let banner = container(text("glasskeyd offline").size(11.0).font(FONT_MEDIUM))
-                .padding([3.0, 8.0])
+            let banner = container(text("glasskeyd offline").size(10.5).font(FONT_MEDIUM))
+                .padding([2.5, 7.0])
                 .style(theme::status_banner_style(false));
             left = left.push(banner);
         }
         DaemonStatus::Preview => {
-            let banner = container(text("preview").size(11.0).font(FONT_MEDIUM))
-                .padding([3.0, 8.0])
+            let banner = container(text("preview").size(10.5).font(FONT_MEDIUM))
+                .padding([2.5, 7.0])
                 .style(theme::status_banner_style(true));
             left = left.push(banner);
         }
         DaemonStatus::Connecting | DaemonStatus::Online => {}
     }
 
-    // Center slot: recessed smoked track layer switcher (ABC | SYM & Fn)
+    // Center slot: LB | [ ABC | SYM & Fn ] | RB
     let layer = ui.osk.layer();
-    let abc_btn = button(text("ABC").size(12.0).font(FONT_SEMIBOLD))
-        .padding([4.0, 12.0])
+    let abc_btn = button(text("ABC").size(11.5).font(FONT_SEMIBOLD))
+        .padding([3.5, 11.0])
         .style(theme::segment_button_style(layer == Layer::Main))
         .on_press(Message::SwitchLayer(Layer::Main));
 
-    let sym_btn = button(text("SYM & Fn").size(12.0).font(FONT_SEMIBOLD))
-        .padding([4.0, 12.0])
+    let sym_btn = button(text("SYM & Fn").size(11.5).font(FONT_SEMIBOLD))
+        .padding([3.5, 11.0])
         .style(theme::segment_button_style(layer == Layer::SymFn))
         .on_press(Message::SwitchLayer(Layer::SymFn));
 
-    let switcher = container(row![abc_btn, sym_btn].spacing(3.0).align_y(Alignment::Center))
+    let track = container(row![abc_btn, sym_btn].spacing(3.0).align_y(Alignment::Center))
         .padding(3.0)
         .style(theme::segmented_track_style);
 
-    // Right slot: active sticky modifier pills + subtle glass close button
-    let mut right = row![].spacing(6.0).align_y(Alignment::Center);
+    let switcher = row![pad_badge_pill("LB", false), track, pad_badge_pill("RB", false)]
+        .spacing(5.0)
+        .align_y(Alignment::Center);
+
+    // Right slot: active sticky modifier pills + compact monochrome legend + close button
+    let mut right = row![].spacing(5.0).align_y(Alignment::Center);
     for modifier in ui.osk.active_modifiers() {
         let locked = ui.osk.mod_state(modifier) == ModState::Locked;
         let name = match modifier {
@@ -307,15 +421,26 @@ fn utility_bar(ui: &GlassKeyUi) -> Element<'_, Message> {
             Modifier::Super => "Super",
             Modifier::Shift => "Shift",
         };
-        let badge = container(text(name).size(11.0).font(FONT_SEMIBOLD))
-            .padding([3.0, 7.0])
+        let badge = container(text(name).size(10.0).font(FONT_SEMIBOLD))
+            .padding([2.0, 6.0])
             .style(theme::mod_badge_style(locked));
         right = right.push(badge);
     }
 
-    let close_btn = button(icons::close_icon(14.0, theme::TEXT_SECONDARY))
-        .width(Length::Fixed(30.0))
-        .height(Length::Fixed(28.0))
+    let legend = row![
+        legend_chip("A", "Type"),
+        legend_chip("X", "⌫"),
+        legend_chip("Y", "Space"),
+        legend_chip("RT", "↵"),
+        legend_chip("B", "Close"),
+    ]
+    .spacing(6.0)
+    .align_y(Alignment::Center);
+    right = right.push(legend);
+
+    let close_btn = button(icons::close_icon(13.5, theme::TEXT_SECONDARY))
+        .width(Length::Fixed(28.0))
+        .height(Length::Fixed(26.0))
         .padding(0.0)
         .style(theme::utility_pill_style(true))
         .on_press(Message::CloseRequested);
@@ -339,6 +464,36 @@ fn utility_bar(ui: &GlassKeyUi) -> Element<'_, Message> {
         .height(Length::Fixed(theme::TOP_BAR_HEIGHT))
         .align_y(Alignment::Center)
         .into()
+}
+
+fn pad_badge_pill<'a>(label: &'a str, on_crystal: bool) -> Element<'a, Message> {
+    container(text(label).size(9.0).font(FONT_SEMIBOLD))
+        .padding([1.5, 4.5])
+        .style(theme::pad_badge_style(on_crystal))
+        .into()
+}
+
+fn legend_chip<'a>(badge: &'a str, label: &'a str) -> Element<'a, Message> {
+    row![
+        pad_badge_pill(badge, false),
+        text(label)
+            .size(10.0)
+            .font(FONT_MEDIUM)
+            .color(theme::TEXT_MUTED),
+    ]
+    .spacing(3.0)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn shortcut_badge_for_key(id: &str) -> Option<&'static str> {
+    match id {
+        "backspace" | "sym_backspace" => Some("X"),
+        "space" | "sym_space" => Some("Y"),
+        "enter" => Some("RT"),
+        "shift_l" => Some("LT"),
+        _ => None,
+    }
 }
 
 fn key_grid(ui: &GlassKeyUi) -> Element<'_, Message> {
@@ -398,11 +553,24 @@ fn keycap_widget<'a>(
         }
     };
 
+    let is_focused = ui.gamepad_focus_visible && ui.osk.focus() == (row_idx, col_idx);
+    let dimmed = ui.gamepad_focus_visible && !is_focused;
+    let is_gpu = ui.layer_shell_mode && ui.render_caps.is_gpu;
+    let visual = KeyVisual::new(style_kind, is_focused, dimmed, is_gpu);
+
     let active_crystal = style_kind == KeyStyleKind::ActiveCrystal;
     let primary_color = if active_crystal {
         theme::ON_CRYSTAL
+    } else if is_focused {
+        theme::TEXT_PRIMARY
     } else if style_kind == KeyStyleKind::Special {
-        theme::TEXT_SECONDARY
+        if dimmed {
+            theme::TEXT_DIM_SECONDARY
+        } else {
+            theme::TEXT_SECONDARY
+        }
+    } else if dimmed {
+        theme::TEXT_DIM_PRIMARY
     } else {
         theme::TEXT_PRIMARY
     };
@@ -413,7 +581,7 @@ fn keycap_widget<'a>(
     let main_text = container(
         text(primary_label)
             .size(font_size)
-            .font(if active_crystal {
+            .font(if active_crystal || is_focused {
                 FONT_BOLD
             } else {
                 FONT_SEMIBOLD
@@ -435,7 +603,7 @@ fn keycap_widget<'a>(
     .align_x(Alignment::Center)
     .align_y(Alignment::Center);
 
-    let content: Element<'a, Message> = if let Some(solid) = indicator_solid {
+    let base_content: Element<'a, Message> = if let Some(solid) = indicator_solid {
         let dot = container(icons::modifier_dot(solid, theme::ON_CRYSTAL))
             .width(Length::Fill)
             .height(Length::Fill)
@@ -470,12 +638,29 @@ fn keycap_widget<'a>(
         main_text.into()
     };
 
+    let content: Element<'a, Message> = if let Some(badge) = shortcut_badge_for_key(key.id) {
+        let pad_pill = container(pad_badge_pill(badge, active_crystal))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(Padding {
+                top: 0.0,
+                right: 4.5,
+                bottom: 3.5,
+                left: 0.0,
+            })
+            .align_x(Alignment::End)
+            .align_y(Alignment::End);
+        stack![base_content, pad_pill].into()
+    } else {
+        base_content
+    };
+
     if repeat::is_repeatable(key) {
         RepeatKey::new(
             content,
             Length::FillPortion(key.width_units),
             Length::Fill,
-            style_kind,
+            visual,
             move |source| Message::RepeatKeyDown(row_idx, col_idx, source),
         )
         .into()
@@ -484,7 +669,7 @@ fn keycap_widget<'a>(
             .width(Length::FillPortion(key.width_units))
             .height(Length::Fill)
             .padding(0.0)
-            .style(theme::key_button_style(style_kind))
+            .style(theme::key_button_style(visual))
             .on_press(Message::KeyPressed(row_idx, col_idx))
             .into()
     }
@@ -614,7 +799,7 @@ struct RepeatKey<'a, Msg> {
     content: Element<'a, Msg>,
     width: Length,
     height: Length,
-    style_kind: KeyStyleKind,
+    visual: KeyVisual,
     on_press: Box<dyn Fn(PointerSource) -> Msg + 'a>,
 }
 
@@ -623,14 +808,14 @@ impl<'a, Msg> RepeatKey<'a, Msg> {
         content: impl Into<Element<'a, Msg>>,
         width: Length,
         height: Length,
-        style_kind: KeyStyleKind,
+        visual: KeyVisual,
         on_press: impl Fn(PointerSource) -> Msg + 'a,
     ) -> Self {
         Self {
             content: content.into(),
             width,
             height,
-            style_kind,
+            visual,
             on_press: Box::new(on_press),
         }
     }
@@ -817,7 +1002,7 @@ impl<Msg> iced_core::Widget<Msg, Theme, iced_renderer::Renderer> for RepeatKey<'
         } else {
             button::Status::Active
         };
-        let style = (theme::key_button_style(self.style_kind))(theme, status);
+        let style = (theme::key_button_style(self.visual))(theme, status);
 
         if style.background.is_some()
             || style.border.width > 0.0
@@ -1050,5 +1235,17 @@ mod tests {
         let paste = find_key(Layer::SymFn, "paste");
         assert_eq!(key_font_size(del, del.label), 12.5);
         assert_eq!(key_font_size(paste, paste.label), 12.5);
+    }
+
+    #[test]
+    fn shortcut_badges_match_steamos_bindings() {
+        assert_eq!(shortcut_badge_for_key("backspace"), Some("X"));
+        assert_eq!(shortcut_badge_for_key("sym_backspace"), Some("X"));
+        assert_eq!(shortcut_badge_for_key("space"), Some("Y"));
+        assert_eq!(shortcut_badge_for_key("sym_space"), Some("Y"));
+        assert_eq!(shortcut_badge_for_key("enter"), Some("RT"));
+        assert_eq!(shortcut_badge_for_key("shift_l"), Some("LT"));
+        assert_eq!(shortcut_badge_for_key("shift_r"), None);
+        assert_eq!(shortcut_badge_for_key("a"), None);
     }
 }

@@ -32,4 +32,13 @@ impl DaemonInterface {
         let sender = sender_of(&header)?;
         Ok(self.service.release_all(&sender).await?)
     }
+
+    async fn set_input_intercept(
+        &self,
+        enabled: bool,
+        #[zbus(header)] header: Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        let sender = sender_of(&header)?;
+        Ok(self.service.set_input_intercept(&sender, enabled).await?)
+    }
 }

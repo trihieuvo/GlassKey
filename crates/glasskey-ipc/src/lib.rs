@@ -27,6 +27,12 @@ pub trait Daemon {
 
     /// Releases every key currently tracked as pressed on the virtual keyboard.
     fn release_all(&self) -> zbus::Result<()>;
+
+    /// Reference-counted InputPlumber `InterceptMode` fallback.
+    ///
+    /// Acquires `INTERCEPT_ALL` (2) on the first owner (saving the prior `0`/`1` mode)
+    /// and restores the saved mode when the last owner releases or disconnects.
+    fn set_input_intercept(&self, enabled: bool) -> zbus::Result<()>;
 }
 
 /// Client proxy for the session-bus GlassKey UI controller.
