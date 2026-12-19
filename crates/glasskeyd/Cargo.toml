@@ -1,0 +1,13 @@
+[package]
+name = "glasskeyd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+glasskey-core.workspace = true
+glasskey-ipc.workspace = true
+zbus.workspace = true
+futures-util.workspace = true
+futures-channel.workspace = true
+libc.workspace = true

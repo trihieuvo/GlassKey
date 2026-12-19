@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/glasskey-core",
+    "crates/glasskey-ipc",
+    "crates/glasskeyd",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+glasskey-core = { path = "crates/glasskey-core" }
+glasskey-ipc = { path = "crates/glasskey-ipc" }
+zbus = "6"
+futures-util = "0.3"
+futures-channel = "0.3"
+libc = "0.2"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

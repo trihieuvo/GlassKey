@@ -1,0 +1,21 @@
+[Unit]
+Description=GlassKey virtual keyboard daemon
+After=dbus.service
+
+[Service]
+Type=dbus
+BusName=io.github.glasskey.Daemon1
+ExecStart=/usr/local/bin/glasskeyd
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectKernelTunables=yes
+# Do not enable PrivateDevices=: the daemon opens /dev/uinput directly.
+DeviceAllow=/dev/uinput rw
+
+[Install]
+WantedBy=graphical.target
