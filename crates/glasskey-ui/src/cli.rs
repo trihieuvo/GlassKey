@@ -38,6 +38,7 @@ pub enum ResolvedBackend {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum OutputTarget {
     #[default]
+    Handheld,
     Active,
     Connector(String),
 }
@@ -48,7 +49,9 @@ impl OutputTarget {
         if trimmed.is_empty() {
             return Err("invalid --output value: must not be empty".to_owned());
         }
-        if trimmed.eq_ignore_ascii_case("active") {
+        if trimmed.eq_ignore_ascii_case("handheld") {
+            Ok(Self::Handheld)
+        } else if trimmed.eq_ignore_ascii_case("active") {
             Ok(Self::Active)
         } else {
             Ok(Self::Connector(trimmed.to_owned()))
@@ -132,7 +135,7 @@ fn set_mode(slot: &mut Option<LaunchMode>, mode: LaunchMode) -> Result<(), Strin
 pub fn help_text() -> &'static str {
     "glasskey-ui - Optical Liquid Glass virtual keyboard for Linux\n\
      \n\
-     Usage: glasskey-ui [--toggle|--show|--hide] [--backend auto|layer-shell|floating] [--output active|<connector>] [--no-daemon]\n\
+     Usage: glasskey-ui [--toggle|--show|--hide] [--backend auto|layer-shell|floating] [--output handheld|active|<connector>] [--no-daemon]\n\
      \n\
        --toggle               show if hidden, hide if visible (default)\n\
        --show                 show keyboard (no-op if already visible)\n\
@@ -140,7 +143,7 @@ pub fn help_text() -> &'static str {
        --backend auto         layer-shell on Wayland except GNOME, otherwise floating (default)\n\
        --backend layer-shell  always use wlr-layer-shell\n\
        --backend floating     always use a regular window\n\
-       --output <target>      target monitor: active (default) or Wayland connector (e.g. eDP-1)\n\
+       --output <target>      target monitor: handheld (default; built-in eDP-/DSI-/LVDS-, else active), active, or Wayland connector (e.g. eDP-1)\n\
        --no-daemon            run UI preview without connecting to glasskeyd\n\
        -h, --help             print this help message\n"
 }
@@ -191,13 +194,19 @@ mod tests {
         assert_eq!(cli, Cli::default());
         assert_eq!(cli.mode, LaunchMode::Toggle);
         assert_eq!(cli.backend, BackendChoice::Auto);
-        assert_eq!(cli.output, OutputTarget::Active);
+        assert_eq!(cli.output, OutputTarget::Handheld);
         assert!(!cli.no_daemon);
         assert!(!cli.help);
     }
 
     #[test]
     fn parse_output_targets() {
+        let handheld = Cli::parse(["--output", "handheld"].into_iter().map(str::to_owned)).unwrap();
+        assert_eq!(handheld.output, OutputTarget::Handheld);
+
+        let handheld_ci = Cli::parse(["--output=HANDHELD"].into_iter().map(str::to_owned)).unwrap();
+        assert_eq!(handheld_ci.output, OutputTarget::Handheld);
+
         let active = Cli::parse(["--output", "active"].into_iter().map(str::to_owned)).unwrap();
         assert_eq!(active.output, OutputTarget::Active);
 
@@ -213,6 +222,13 @@ mod tests {
         assert!(Cli::parse(["--output".to_owned()]).is_err());
         assert!(Cli::parse(["--output=".to_owned()]).is_err());
         assert!(Cli::parse(["--output".to_owned(), "   ".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn help_text_mentions_handheld_output_default() {
+        let text = help_text();
+        assert!(text.contains("[--output handheld|active|<connector>]"));
+        assert!(text.contains("handheld (default"));
     }
 
     #[test]

@@ -309,14 +309,29 @@ impl ObjectData for OutputNameData {
     fn destroyed(&self, _object_id: ObjectId) {}
 }
 
-fn select_matching_output<T>(
+fn is_builtin_panel_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"edp-") || p.eq_ignore_ascii_case(b"dsi-"))
+        || bytes
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"lvds-"))
+}
+
+fn select_target_output<T>(
     candidates: Vec<(T, Option<String>)>,
-    wanted: &str,
+    target: &OutputTarget,
 ) -> (Option<T>, Vec<T>) {
     let mut matched = None;
     let mut unused = Vec::new();
     for (output, name) in candidates {
-        if matched.is_none() && name.as_deref() == Some(wanted) {
+        let is_match = match (&name, target) {
+            (Some(n), OutputTarget::Handheld) => is_builtin_panel_name(n),
+            (Some(n), OutputTarget::Connector(wanted)) => n == wanted,
+            _ => false,
+        };
+        if matched.is_none() && is_match {
             matched = Some(output);
         } else {
             unused.push(output);
@@ -325,17 +340,28 @@ fn select_matching_output<T>(
     (matched, unused)
 }
 
-/// Resolves `--output <active|connector>` to a `layershellev::StartMode` by
-/// matching `wl_output::Event::Name` on the shared Wayland connection.
+/// Resolves `--output <handheld|active|connector>` to a `layershellev::StartMode`
+/// by matching `wl_output::Event::Name` on the shared Wayland connection.
+///
+/// For `OutputTarget::Handheld`, prefers the first built-in panel (`eDP-`,
+/// `DSI-`, or `LVDS-`, case-insensitive) and falls back silently to
+/// `StartMode::Active` when none is present.
 fn resolve_start_mode(connection: &Connection, target: &OutputTarget) -> StartMode {
-    let OutputTarget::Connector(wanted) = target else {
+    if matches!(target, OutputTarget::Active) {
         return StartMode::Active;
+    }
+
+    let warn_target = match target {
+        OutputTarget::Connector(wanted) => Some(wanted.as_str()),
+        OutputTarget::Handheld | OutputTarget::Active => None,
     };
 
     let Ok((globals, mut queue)) = registry_queue_init::<OutputProbe>(connection) else {
-        eprintln!(
-            "glasskey-ui: failed to query Wayland outputs for '{wanted}', falling back to active"
-        );
+        if let Some(wanted) = warn_target {
+            eprintln!(
+                "glasskey-ui: failed to query Wayland outputs for '{wanted}', falling back to active"
+            );
+        }
         return StartMode::Active;
     };
 
@@ -347,9 +373,11 @@ fn resolve_start_mode(connection: &Connection, target: &OutputTarget) -> StartMo
     });
 
     if output_globals.is_empty() {
-        eprintln!(
-            "glasskey-ui: no wl_output v4+ globals available for '{wanted}', falling back to active"
-        );
+        if let Some(wanted) = warn_target {
+            eprintln!(
+                "glasskey-ui: no wl_output v4+ globals available for '{wanted}', falling back to active"
+            );
+        }
         return StartMode::Active;
     }
 
@@ -367,15 +395,19 @@ fn resolve_start_mode(connection: &Connection, target: &OutputTarget) -> StartMo
         match registry.send_constructor::<WlOutput>(req, data) {
             Ok(output) => bound.push((output, slot)),
             Err(err) => {
-                eprintln!("glasskey-ui: failed to bind wl_output {global_name}: {err}");
+                if warn_target.is_some() {
+                    eprintln!("glasskey-ui: failed to bind wl_output {global_name}: {err}");
+                }
             }
         }
     }
 
     if let Err(err) = queue.roundtrip(&mut OutputProbe) {
-        eprintln!(
-            "glasskey-ui: wl_output roundtrip failed while locating '{wanted}': {err}; falling back to active"
-        );
+        if let Some(wanted) = warn_target {
+            eprintln!(
+                "glasskey-ui: wl_output roundtrip failed while locating '{wanted}': {err}; falling back to active"
+            );
+        }
         for (output, _) in bound {
             output.release();
         }
@@ -389,7 +421,7 @@ fn resolve_start_mode(connection: &Connection, target: &OutputTarget) -> StartMo
             (output, name)
         })
         .collect();
-    let (matched, unused) = select_matching_output(candidates, wanted);
+    let (matched, unused) = select_target_output(candidates, target);
 
     for output in unused {
         output.release();
@@ -398,7 +430,9 @@ fn resolve_start_mode(connection: &Connection, target: &OutputTarget) -> StartMo
     if let Some(output) = matched {
         StartMode::TargetOutput(output)
     } else {
-        eprintln!("glasskey-ui: output '{wanted}' not found, falling back to active");
+        if let Some(wanted) = warn_target {
+            eprintln!("glasskey-ui: output '{wanted}' not found, falling back to active");
+        }
         StartMode::Active
     }
 }
@@ -1501,13 +1535,14 @@ mod tests {
     }
 
     #[test]
-    fn select_matching_output_picks_connector_and_returns_unused() {
+    fn select_target_output_matches_connector_and_handheld_panels() {
+        let target = OutputTarget::Connector("eDP-1".to_owned());
         let candidates = vec![
             (1u32, Some("HDMI-A-1".to_owned())),
             (2u32, Some("eDP-1".to_owned())),
             (3u32, None),
         ];
-        let (matched, unused) = select_matching_output(candidates, "eDP-1");
+        let (matched, unused) = select_target_output(candidates, &target);
         assert_eq!(matched, Some(2));
         assert_eq!(unused, vec![1, 3]);
 
@@ -1515,8 +1550,53 @@ mod tests {
             (10u32, Some("HDMI-A-1".to_owned())),
             (20u32, Some("DP-1".to_owned())),
         ];
-        let (matched, unused) = select_matching_output(candidates, "eDP-1");
+        let (matched, unused) = select_target_output(candidates, &target);
         assert_eq!(matched, None);
         assert_eq!(unused, vec![10, 20]);
+
+        // Handheld matches eDP-/DSI-/LVDS- case-insensitively and returns the first match.
+        let handheld = OutputTarget::Handheld;
+        let candidates = vec![
+            (1u32, Some("HDMI-A-1".to_owned())),
+            (2u32, Some("edp-1".to_owned())),
+            (3u32, Some("DSI-1".to_owned())),
+        ];
+        let (matched, unused) = select_target_output(candidates, &handheld);
+        assert_eq!(matched, Some(2));
+        assert_eq!(unused, vec![1, 3]);
+
+        let (matched, unused) = select_target_output(
+            vec![
+                (1u32, Some("DP-2".to_owned())),
+                (2u32, Some("dsi-0".to_owned())),
+            ],
+            &handheld,
+        );
+        assert_eq!(matched, Some(2));
+        assert_eq!(unused, vec![1]);
+
+        let (matched, unused) = select_target_output(
+            vec![
+                (1u32, Some("Virtual-1".to_owned())),
+                (2u32, Some("lvds-1".to_owned())),
+            ],
+            &handheld,
+        );
+        assert_eq!(matched, Some(2));
+        assert_eq!(unused, vec![1]);
+
+        // External/virtual-only outputs return None so resolve_start_mode falls back to Active.
+        let (matched, unused) = select_target_output(
+            vec![
+                (1u32, Some("HDMI-A-1".to_owned())),
+                (2u32, Some("DP-1".to_owned())),
+                (3u32, Some("Virtual-1".to_owned())),
+                (4u32, Some("eDP1".to_owned())),
+                (5u32, None),
+            ],
+            &handheld,
+        );
+        assert_eq!(matched, None);
+        assert_eq!(unused, vec![1, 2, 3, 4, 5]);
     }
 }
