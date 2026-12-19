@@ -9,10 +9,12 @@ use iced::{
 };
 
 use crate::{
+    cli::OutputTarget,
     icons,
     io::{self, IoHandle},
     layer_host,
     message::{DaemonStatus, ImInfo, Message, RenderCaps},
+    repeat::{self, PointerSource, RepeatState},
     theme::{self, KeyStyleKind},
 };
 
@@ -31,6 +33,7 @@ const FONT_BOLD: Font = Font {
 
 pub struct GlassKeyUi {
     osk: OskState,
+    repeat: RepeatState,
     im: Option<ImInfo>,
     daemon_status: DaemonStatus,
     render_caps: RenderCaps,
@@ -47,6 +50,7 @@ impl GlassKeyUi {
         };
         Self {
             osk: OskState::new(),
+            repeat: RepeatState::new(),
             im: None,
             daemon_status,
             render_caps: RenderCaps {
@@ -67,18 +71,48 @@ impl GlassKeyUi {
     }
 }
 
+fn emit_key(ui: &mut GlassKeyUi, row: usize, col: usize, now: Instant) {
+    let events = ui.osk.press_key(row, col, now);
+    if !events.is_empty()
+        && let Some(io) = ui.io.as_ref()
+    {
+        io.send_keys(events);
+    }
+}
+
 fn update(ui: &mut GlassKeyUi, message: Message) -> Task<Message> {
     match message {
         Message::KeyPressed(r, c) => {
-            let events = ui.osk.press_key(r, c, Instant::now());
-            if !events.is_empty()
-                && let Some(io) = ui.io.as_ref()
-            {
-                io.send_keys(events);
+            emit_key(ui, r, c, Instant::now());
+            Task::none()
+        }
+        Message::RepeatKeyDown(r, c, source) => {
+            let now = Instant::now();
+            ui.repeat.start(ui.osk.layer(), r, c, source, now);
+            emit_key(ui, r, c, now);
+            Task::none()
+        }
+        Message::RepeatTick(generation) => {
+            let now = Instant::now();
+            if let Some((layer, r, c)) = ui.repeat.poll(generation, now) {
+                if layer == ui.osk.layer() {
+                    emit_key(ui, r, c, now);
+                } else {
+                    ui.repeat.stop();
+                }
             }
             Task::none()
         }
+        Message::PointerReleased(source) => {
+            ui.repeat.stop_for_source(source);
+            Task::none()
+        }
+        Message::CancelRepeat => {
+            ui.repeat.stop();
+            Task::none()
+        }
         Message::SwitchLayer(layer) => {
+            ui.repeat.stop();
             ui.osk.set_layer(layer);
             Task::none()
         }
@@ -89,6 +123,7 @@ fn update(ui: &mut GlassKeyUi, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::CloseRequested | Message::RemoteClose => {
+            ui.repeat.stop();
             ui.osk.reset_modifiers();
             if let Some(io) = ui.io.as_ref() {
                 io.shutdown_sync();
@@ -110,11 +145,31 @@ fn update(ui: &mut GlassKeyUi, message: Message) -> Task<Message> {
     }
 }
 
-fn subscription(_ui: &GlassKeyUi) -> iced::Subscription<Message> {
+fn subscription(ui: &GlassKeyUi) -> iced::Subscription<Message> {
     iced::Subscription::batch([
         io::subscription(),
+        repeat::subscription(ui.repeat.active()),
         iced::window::close_requests().map(|_| Message::RemoteClose),
+        iced::event::listen_with(global_release_event),
     ])
+}
+
+fn global_release_event(
+    event: iced::Event,
+    _status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    match event {
+        iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
+            Some(Message::PointerReleased(PointerSource::Mouse))
+        }
+        iced::Event::Touch(iced::touch::Event::FingerLifted { id, .. })
+        | iced::Event::Touch(iced::touch::Event::FingerLost { id, .. }) => {
+            Some(Message::PointerReleased(PointerSource::Touch(id.0)))
+        }
+        iced::Event::Window(iced::window::Event::Unfocused) => Some(Message::CancelRepeat),
+        _ => None,
+    }
 }
 
 fn layer_style(_ui: &GlassKeyUi, _theme: &Theme) -> iced::theme::Style {
@@ -360,8 +415,6 @@ fn keycap_widget<'a>(
             .size(font_size)
             .font(if active_crystal {
                 FONT_BOLD
-            } else if style_kind == KeyStyleKind::Alpha {
-                FONT_MEDIUM
             } else {
                 FONT_SEMIBOLD
             })
@@ -369,6 +422,16 @@ fn keycap_widget<'a>(
     )
     .width(Length::Fill)
     .height(Length::Fill)
+    .padding(if hint_label.is_some() {
+        Padding {
+            top: 4.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+        }
+    } else {
+        Padding::ZERO
+    })
     .align_x(Alignment::Center)
     .align_y(Alignment::Center);
 
@@ -395,7 +458,7 @@ fn keycap_widget<'a>(
         .width(Length::Fill)
         .height(Length::Fill)
         .padding(Padding {
-            top: 3.0,
+            top: 2.5,
             right: 5.0,
             bottom: 0.0,
             left: 0.0,
@@ -407,13 +470,24 @@ fn keycap_widget<'a>(
         main_text.into()
     };
 
-    button(content)
-        .width(Length::FillPortion(key.width_units))
-        .height(Length::Fill)
-        .padding(0.0)
-        .style(theme::key_button_style(style_kind))
-        .on_press(Message::KeyPressed(row_idx, col_idx))
+    if repeat::is_repeatable(key) {
+        RepeatKey::new(
+            content,
+            Length::FillPortion(key.width_units),
+            Length::Fill,
+            style_kind,
+            move |source| Message::RepeatKeyDown(row_idx, col_idx, source),
+        )
         .into()
+    } else {
+        button(content)
+            .width(Length::FillPortion(key.width_units))
+            .height(Length::Fill)
+            .padding(0.0)
+            .style(theme::key_button_style(style_kind))
+            .on_press(Message::KeyPressed(row_idx, col_idx))
+            .into()
+    }
 }
 
 fn is_special_key_id(id: &str) -> bool {
@@ -484,14 +558,303 @@ fn format_key_labels(
 }
 
 fn key_font_size(key: &KeyDef, label: &str) -> f32 {
-    if key.id == "backspace" || key.id == "sym_backspace" || key.id == "enter" {
-        16.0
+    if matches!(
+        key.id,
+        "backspace"
+            | "sym_backspace"
+            | "enter"
+            | "up"
+            | "down"
+            | "left"
+            | "right"
+            | "sym_up"
+            | "sym_down"
+            | "sym_left"
+            | "sym_right"
+    ) {
+        17.0
     } else if label.chars().count() == 1 {
-        14.5
-    } else if label.chars().count() <= 4 {
-        12.0
+        15.5
+    } else if matches!(
+        key.id,
+        "tab"
+            | "capslock"
+            | "shift_l"
+            | "shift_r"
+            | "ctrl"
+            | "alt_l"
+            | "alt_r"
+            | "super"
+            | "esc"
+            | "sym_esc"
+            | "space"
+            | "sym_space"
+            | "sym"
+            | "abc"
+    ) {
+        13.0
     } else {
-        11.5
+        12.5
+    }
+}
+
+#[derive(Debug, Default)]
+struct RepeatKeyState {
+    is_pressed: bool,
+    active_pointer: Option<PointerSource>,
+    hovered: bool,
+}
+
+/// Lightweight press-triggered keycap widget for auto-repeating keys.
+///
+/// Unlike `iced::widget::button` (which emits `on_press` on release), this widget
+/// fires immediately on pointer/touch down and clears visual press state on matching
+/// release, touch loss, or window unfocus while rendering the exact `key_button_style`.
+struct RepeatKey<'a, Msg> {
+    content: Element<'a, Msg>,
+    width: Length,
+    height: Length,
+    style_kind: KeyStyleKind,
+    on_press: Box<dyn Fn(PointerSource) -> Msg + 'a>,
+}
+
+impl<'a, Msg> RepeatKey<'a, Msg> {
+    fn new(
+        content: impl Into<Element<'a, Msg>>,
+        width: Length,
+        height: Length,
+        style_kind: KeyStyleKind,
+        on_press: impl Fn(PointerSource) -> Msg + 'a,
+    ) -> Self {
+        Self {
+            content: content.into(),
+            width,
+            height,
+            style_kind,
+            on_press: Box::new(on_press),
+        }
+    }
+}
+
+impl<Msg> iced_core::Widget<Msg, Theme, iced_renderer::Renderer> for RepeatKey<'_, Msg> {
+    fn tag(&self) -> iced_core::widget::tree::Tag {
+        iced_core::widget::tree::Tag::of::<RepeatKeyState>()
+    }
+
+    fn state(&self) -> iced_core::widget::tree::State {
+        iced_core::widget::tree::State::new(RepeatKeyState::default())
+    }
+
+    fn children(&self) -> Vec<iced_core::widget::Tree> {
+        vec![iced_core::widget::Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut iced_core::widget::Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> iced::Size<Length> {
+        iced::Size {
+            width: self.width,
+            height: self.height,
+        }
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut iced_core::widget::Tree,
+        renderer: &iced_renderer::Renderer,
+        limits: &iced_core::layout::Limits,
+    ) -> iced_core::layout::Node {
+        iced_core::layout::padded(limits, self.width, self.height, Padding::ZERO, |limits| {
+            self.content
+                .as_widget_mut()
+                .layout(&mut tree.children[0], renderer, limits)
+        })
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut iced_core::widget::Tree,
+        layout: iced_core::Layout<'_>,
+        renderer: &iced_renderer::Renderer,
+        operation: &mut dyn iced_core::widget::Operation,
+    ) {
+        operation.container(None, layout.bounds());
+        operation.traverse(&mut |operation| {
+            if let Some(child_layout) = layout.children().next() {
+                self.content.as_widget_mut().operate(
+                    &mut tree.children[0],
+                    child_layout,
+                    renderer,
+                    operation,
+                );
+            }
+        });
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut iced_core::widget::Tree,
+        event: &iced_core::Event,
+        layout: iced_core::Layout<'_>,
+        cursor: iced_core::mouse::Cursor,
+        renderer: &iced_renderer::Renderer,
+        clipboard: &mut dyn iced_core::Clipboard,
+        shell: &mut iced_core::Shell<'_, Msg>,
+        viewport: &iced::Rectangle,
+    ) {
+        if let Some(child_layout) = layout.children().next() {
+            self.content.as_widget_mut().update(
+                &mut tree.children[0],
+                event,
+                child_layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+        }
+
+        if shell.is_event_captured() {
+            return;
+        }
+
+        let bounds = layout.bounds();
+        let state = tree.state.downcast_mut::<RepeatKeyState>();
+
+        match event {
+            iced_core::Event::Mouse(iced_core::mouse::Event::ButtonPressed(
+                iced_core::mouse::Button::Left,
+            )) => {
+                if cursor.is_over(bounds) {
+                    state.is_pressed = true;
+                    state.active_pointer = Some(PointerSource::Mouse);
+                    shell.publish((self.on_press)(PointerSource::Mouse));
+                    shell.capture_event();
+                    shell.request_redraw();
+                }
+            }
+            iced_core::Event::Touch(iced_core::touch::Event::FingerPressed { id, .. }) => {
+                if cursor.is_over(bounds) {
+                    let source = PointerSource::Touch(id.0);
+                    state.is_pressed = true;
+                    state.active_pointer = Some(source);
+                    shell.publish((self.on_press)(source));
+                    shell.capture_event();
+                    shell.request_redraw();
+                }
+            }
+            iced_core::Event::Mouse(iced_core::mouse::Event::ButtonReleased(
+                iced_core::mouse::Button::Left,
+            )) => {
+                if state.is_pressed && state.active_pointer == Some(PointerSource::Mouse) {
+                    state.is_pressed = false;
+                    state.active_pointer = None;
+                    shell.capture_event();
+                    shell.request_redraw();
+                }
+            }
+            iced_core::Event::Touch(iced_core::touch::Event::FingerLifted { id, .. })
+            | iced_core::Event::Touch(iced_core::touch::Event::FingerLost { id, .. }) => {
+                let source = PointerSource::Touch(id.0);
+                if state.is_pressed && state.active_pointer == Some(source) {
+                    state.is_pressed = false;
+                    state.active_pointer = None;
+                    shell.capture_event();
+                    shell.request_redraw();
+                }
+            }
+            iced_core::Event::Window(iced_core::window::Event::Unfocused) if state.is_pressed => {
+                state.is_pressed = false;
+                state.active_pointer = None;
+                shell.request_redraw();
+            }
+            _ => {}
+        }
+
+        let is_hovered = cursor.is_over(bounds);
+        if state.hovered != is_hovered {
+            state.hovered = is_hovered;
+            shell.request_redraw();
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        _tree: &iced_core::widget::Tree,
+        layout: iced_core::Layout<'_>,
+        cursor: iced_core::mouse::Cursor,
+        _viewport: &iced::Rectangle,
+        _renderer: &iced_renderer::Renderer,
+    ) -> iced_core::mouse::Interaction {
+        if cursor.is_over(layout.bounds()) {
+            iced_core::mouse::Interaction::Pointer
+        } else {
+            iced_core::mouse::Interaction::None
+        }
+    }
+
+    fn draw(
+        &self,
+        tree: &iced_core::widget::Tree,
+        renderer: &mut iced_renderer::Renderer,
+        theme: &Theme,
+        _style: &iced_core::renderer::Style,
+        layout: iced_core::Layout<'_>,
+        cursor: iced_core::mouse::Cursor,
+        viewport: &iced::Rectangle,
+    ) {
+        use iced_core::Renderer as _;
+
+        let bounds = layout.bounds();
+        let state = tree.state.downcast_ref::<RepeatKeyState>();
+        let status = if state.is_pressed {
+            button::Status::Pressed
+        } else if cursor.is_over(bounds) {
+            button::Status::Hovered
+        } else {
+            button::Status::Active
+        };
+        let style = (theme::key_button_style(self.style_kind))(theme, status);
+
+        if style.background.is_some()
+            || style.border.width > 0.0
+            || style.shadow.color.a > 0.0
+        {
+            renderer.fill_quad(
+                iced_core::renderer::Quad {
+                    bounds,
+                    border: style.border,
+                    shadow: style.shadow,
+                    snap: style.snap,
+                },
+                style
+                    .background
+                    .unwrap_or(iced::Background::Color(Color::TRANSPARENT)),
+            );
+        }
+
+        if let Some(child_layout) = layout.children().next() {
+            self.content.as_widget().draw(
+                &tree.children[0],
+                renderer,
+                theme,
+                &iced_core::renderer::Style {
+                    text_color: style.text_color,
+                },
+                child_layout,
+                cursor,
+                viewport,
+            );
+        }
+    }
+}
+
+impl<'a, Msg: 'a> From<RepeatKey<'a, Msg>> for Element<'a, Msg> {
+    fn from(key: RepeatKey<'a, Msg>) -> Self {
+        Element::new(key)
     }
 }
 
@@ -600,9 +963,10 @@ pub fn run_floating() -> Result<(), String> {
 }
 
 /// Layer-shell entry point for Wayland compositors supporting `wlr-layer-shell`.
-pub fn run_layer_shell() -> Result<(), String> {
+pub fn run_layer_shell(output: OutputTarget) -> Result<(), String> {
     layer_host::run(layer_host::HostConfig {
         namespace: "glasskey-ui",
+        output,
         boot: GlassKeyUi::new_layer_shell,
         update,
         view,
@@ -648,5 +1012,43 @@ mod tests {
         assert!(!is_special_key_id("a"));
         assert!(!is_special_key_id("space"));
         assert!(!is_special_key_id("1"));
+    }
+
+    #[test]
+    fn keycap_typography_sizes_match_touchscreen_spec() {
+        let q = find_key(Layer::Main, "q");
+        let one = find_key(Layer::Main, "1");
+        let bs = find_key(Layer::Main, "backspace");
+        let enter = find_key(Layer::Main, "enter");
+        let left = find_key(Layer::Main, "left");
+        let sym_right = find_key(Layer::SymFn, "sym_right");
+
+        assert_eq!(key_font_size(q, "q"), 15.5);
+        assert_eq!(key_font_size(one, "1"), 15.5);
+        assert_eq!(key_font_size(bs, "⌫"), 17.0);
+        assert_eq!(key_font_size(enter, "↵"), 17.0);
+        assert_eq!(key_font_size(left, "←"), 17.0);
+        assert_eq!(key_font_size(sym_right, "→"), 17.0);
+
+        for (layer, id) in [
+            (Layer::Main, "tab"),
+            (Layer::Main, "capslock"),
+            (Layer::Main, "shift_l"),
+            (Layer::Main, "ctrl"),
+            (Layer::Main, "alt_l"),
+            (Layer::Main, "super"),
+            (Layer::Main, "esc"),
+            (Layer::Main, "space"),
+            (Layer::Main, "sym"),
+            (Layer::SymFn, "abc"),
+        ] {
+            let k = find_key(layer, id);
+            assert_eq!(key_font_size(k, k.label), 13.0, "{id}");
+        }
+
+        let del = find_key(Layer::SymFn, "del");
+        let paste = find_key(Layer::SymFn, "paste");
+        assert_eq!(key_font_size(del, del.label), 12.5);
+        assert_eq!(key_font_size(paste, paste.label), 12.5);
     }
 }

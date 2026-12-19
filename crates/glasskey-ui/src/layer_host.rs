@@ -39,14 +39,18 @@ use layershellev::{
     },
 };
 use wayland_client::{
-    Connection, Proxy, QueueHandle, WEnum,
+    Connection, Dispatch, Proxy, QueueHandle, WEnum,
     backend::{
         Backend, ObjectData, ObjectId,
         protocol::{Argument, Message as WlMessage},
     },
-    globals::GlobalList,
+    globals::{GlobalList, GlobalListContents, registry_queue_init},
     protocol::{
-        wl_compositor::WlCompositor, wl_pointer::ButtonState, wl_region::WlRegion, wl_registry,
+        wl_compositor::WlCompositor,
+        wl_output::{self, WlOutput},
+        wl_pointer::ButtonState,
+        wl_region::WlRegion,
+        wl_registry,
         wl_surface::WlSurface,
     },
 };
@@ -56,6 +60,7 @@ use wayland_protocols::ext::background_effect::v1::client::{
 };
 
 use crate::{
+    cli::OutputTarget,
     message::{Message, RenderCaps},
     theme,
 };
@@ -268,6 +273,136 @@ impl ObjectData for NoopObjectData {
     fn destroyed(&self, _object_id: ObjectId) {}
 }
 
+struct OutputProbe;
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for OutputProbe {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_registry::WlRegistry,
+        _event: wl_registry::Event,
+        _data: &GlobalListContents,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+struct OutputNameData {
+    name: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl ObjectData for OutputNameData {
+    fn event(
+        self: Arc<Self>,
+        backend: &Backend,
+        msg: WlMessage<ObjectId, std::os::unix::io::OwnedFd>,
+    ) -> Option<Arc<dyn ObjectData>> {
+        let conn = Connection::from_backend(backend.clone());
+        if let Ok((_proxy, wl_output::Event::Name { name })) = WlOutput::parse_event(&conn, msg)
+            && let Ok(mut slot) = self.name.lock()
+        {
+            *slot = Some(name);
+        }
+        None
+    }
+
+    fn destroyed(&self, _object_id: ObjectId) {}
+}
+
+fn select_matching_output<T>(
+    candidates: Vec<(T, Option<String>)>,
+    wanted: &str,
+) -> (Option<T>, Vec<T>) {
+    let mut matched = None;
+    let mut unused = Vec::new();
+    for (output, name) in candidates {
+        if matched.is_none() && name.as_deref() == Some(wanted) {
+            matched = Some(output);
+        } else {
+            unused.push(output);
+        }
+    }
+    (matched, unused)
+}
+
+/// Resolves `--output <active|connector>` to a `layershellev::StartMode` by
+/// matching `wl_output::Event::Name` on the shared Wayland connection.
+fn resolve_start_mode(connection: &Connection, target: &OutputTarget) -> StartMode {
+    let OutputTarget::Connector(wanted) = target else {
+        return StartMode::Active;
+    };
+
+    let Ok((globals, mut queue)) = registry_queue_init::<OutputProbe>(connection) else {
+        eprintln!(
+            "glasskey-ui: failed to query Wayland outputs for '{wanted}', falling back to active"
+        );
+        return StartMode::Active;
+    };
+
+    let output_globals: Vec<(u32, u32)> = globals.contents().with_list(|list| {
+        list.iter()
+            .filter(|g| g.interface == "wl_output" && g.version >= 4)
+            .map(|g| (g.name, g.version.min(4)))
+            .collect()
+    });
+
+    if output_globals.is_empty() {
+        eprintln!(
+            "glasskey-ui: no wl_output v4+ globals available for '{wanted}', falling back to active"
+        );
+        return StartMode::Active;
+    }
+
+    let registry = globals.registry();
+    let mut bound: Vec<(WlOutput, Arc<std::sync::Mutex<Option<String>>>)> =
+        Vec::with_capacity(output_globals.len());
+
+    for (global_name, version) in output_globals {
+        let slot = Arc::new(std::sync::Mutex::new(None));
+        let req = wl_registry::Request::Bind {
+            name: global_name,
+            id: (WlOutput::interface(), version),
+        };
+        let data = Arc::new(OutputNameData { name: slot.clone() });
+        match registry.send_constructor::<WlOutput>(req, data) {
+            Ok(output) => bound.push((output, slot)),
+            Err(err) => {
+                eprintln!("glasskey-ui: failed to bind wl_output {global_name}: {err}");
+            }
+        }
+    }
+
+    if let Err(err) = queue.roundtrip(&mut OutputProbe) {
+        eprintln!(
+            "glasskey-ui: wl_output roundtrip failed while locating '{wanted}': {err}; falling back to active"
+        );
+        for (output, _) in bound {
+            output.release();
+        }
+        return StartMode::Active;
+    }
+
+    let candidates = bound
+        .into_iter()
+        .map(|(output, slot)| {
+            let name = slot.lock().ok().and_then(|s| s.clone());
+            (output, name)
+        })
+        .collect();
+    let (matched, unused) = select_matching_output(candidates, wanted);
+
+    for output in unused {
+        output.release();
+    }
+
+    if let Some(output) = matched {
+        StartMode::TargetOutput(output)
+    } else {
+        eprintln!("glasskey-ui: output '{wanted}' not found, falling back to active");
+        StartMode::Active
+    }
+}
+
 struct WaylandEffects {
     compositor: WlCompositor,
     qh: QueueHandle<WindowState<IcedId>>,
@@ -464,6 +599,7 @@ type LayerCompositor = <LayerRenderer as iced_graphics::compositor::Default>::Co
 
 pub struct HostConfig<S, U, V, Sub, Style> {
     pub namespace: &'static str,
+    pub output: OutputTarget,
     pub boot: fn() -> S,
     pub update: U,
     pub view: V,
@@ -1124,10 +1260,11 @@ where
 
     let connection = Connection::connect_to_env()
         .map_err(|err| format!("failed to connect to Wayland display: {err}"))?;
+    let start_mode = resolve_start_mode(&connection, &cfg.output);
 
     // CRITICAL: Layer::Overlay, KeyboardInteractivity::None, ExclusiveZone(0).
     let ev: WindowState<IcedId> = WindowState::new(cfg.namespace)
-        .with_start_mode(StartMode::Active)
+        .with_start_mode(start_mode)
         .with_use_display_handle(true)
         .with_events_transparent(false)
         .with_option_size(Some((0, init_height)))
@@ -1361,5 +1498,25 @@ mod tests {
         let (phys_no_vp_2x, scale_no_vp_2x) = compute_viewport_metrics(1280, 292, 1.75, false);
         assert_eq!(phys_no_vp_2x, Size::new(2560, 584));
         assert_eq!(scale_no_vp_2x, 2.0);
+    }
+
+    #[test]
+    fn select_matching_output_picks_connector_and_returns_unused() {
+        let candidates = vec![
+            (1u32, Some("HDMI-A-1".to_owned())),
+            (2u32, Some("eDP-1".to_owned())),
+            (3u32, None),
+        ];
+        let (matched, unused) = select_matching_output(candidates, "eDP-1");
+        assert_eq!(matched, Some(2));
+        assert_eq!(unused, vec![1, 3]);
+
+        let candidates = vec![
+            (10u32, Some("HDMI-A-1".to_owned())),
+            (20u32, Some("DP-1".to_owned())),
+        ];
+        let (matched, unused) = select_matching_output(candidates, "eDP-1");
+        assert_eq!(matched, None);
+        assert_eq!(unused, vec![10, 20]);
     }
 }

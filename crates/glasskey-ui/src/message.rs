@@ -2,6 +2,8 @@
 
 use glasskey_core::Layer;
 
+use crate::repeat::PointerSource;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RenderCaps {
     pub is_gpu: bool,
@@ -25,6 +27,10 @@ pub struct ImInfo {
 #[derive(Debug, Clone)]
 pub enum Message {
     KeyPressed(usize, usize),
+    RepeatKeyDown(usize, usize, PointerSource),
+    RepeatTick(u64),
+    PointerReleased(PointerSource),
+    CancelRepeat,
     SwitchLayer(Layer),
     CycleInputMethod,
     CloseRequested,

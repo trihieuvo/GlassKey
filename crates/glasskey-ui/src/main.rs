@@ -4,6 +4,7 @@ mod icons;
 mod io;
 mod layer_host;
 mod message;
+mod repeat;
 mod single;
 mod theme;
 mod ui;
@@ -37,7 +38,7 @@ fn main() {
     let _io = io::init(cli.no_daemon, control);
 
     let result = match backend {
-        ResolvedBackend::LayerShell => ui::run_layer_shell(),
+        ResolvedBackend::LayerShell => ui::run_layer_shell(cli.output),
         ResolvedBackend::Floating => ui::run_floating(),
     };
 

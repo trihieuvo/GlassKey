@@ -36,8 +36,30 @@ pub enum ResolvedBackend {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum OutputTarget {
+    #[default]
+    Active,
+    Connector(String),
+}
+
+impl OutputTarget {
+    fn parse(value: &str) -> Result<Self, String> {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return Err("invalid --output value: must not be empty".to_owned());
+        }
+        if trimmed.eq_ignore_ascii_case("active") {
+            Ok(Self::Active)
+        } else {
+            Ok(Self::Connector(trimmed.to_owned()))
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Cli {
     pub backend: BackendChoice,
+    pub output: OutputTarget,
     pub mode: LaunchMode,
     pub no_daemon: bool,
     pub help: bool,
@@ -75,9 +97,17 @@ impl Cli {
                         .ok_or_else(|| "missing value for --backend".to_owned())?;
                     cli.backend = BackendChoice::parse(&value)?;
                 }
+                "--output" => {
+                    let value = args
+                        .next()
+                        .ok_or_else(|| "missing value for --output".to_owned())?;
+                    cli.output = OutputTarget::parse(&value)?;
+                }
                 other => {
                     if let Some(value) = other.strip_prefix("--backend=") {
                         cli.backend = BackendChoice::parse(value)?;
+                    } else if let Some(value) = other.strip_prefix("--output=") {
+                        cli.output = OutputTarget::parse(value)?;
                     } else {
                         return Err(format!("unrecognized argument: {other}"));
                     }
@@ -102,7 +132,7 @@ fn set_mode(slot: &mut Option<LaunchMode>, mode: LaunchMode) -> Result<(), Strin
 pub fn help_text() -> &'static str {
     "glasskey-ui - Optical Liquid Glass virtual keyboard for Linux\n\
      \n\
-     Usage: glasskey-ui [--toggle|--show|--hide] [--backend auto|layer-shell|floating] [--no-daemon]\n\
+     Usage: glasskey-ui [--toggle|--show|--hide] [--backend auto|layer-shell|floating] [--output active|<connector>] [--no-daemon]\n\
      \n\
        --toggle               show if hidden, hide if visible (default)\n\
        --show                 show keyboard (no-op if already visible)\n\
@@ -110,6 +140,7 @@ pub fn help_text() -> &'static str {
        --backend auto         layer-shell on Wayland except GNOME, otherwise floating (default)\n\
        --backend layer-shell  always use wlr-layer-shell\n\
        --backend floating     always use a regular window\n\
+       --output <target>      target monitor: active (default) or Wayland connector (e.g. eDP-1)\n\
        --no-daemon            run UI preview without connecting to glasskeyd\n\
        -h, --help             print this help message\n"
 }
@@ -160,8 +191,28 @@ mod tests {
         assert_eq!(cli, Cli::default());
         assert_eq!(cli.mode, LaunchMode::Toggle);
         assert_eq!(cli.backend, BackendChoice::Auto);
+        assert_eq!(cli.output, OutputTarget::Active);
         assert!(!cli.no_daemon);
         assert!(!cli.help);
+    }
+
+    #[test]
+    fn parse_output_targets() {
+        let active = Cli::parse(["--output", "active"].into_iter().map(str::to_owned)).unwrap();
+        assert_eq!(active.output, OutputTarget::Active);
+
+        let active_ci = Cli::parse(["--output=ACTIVE"].into_iter().map(str::to_owned)).unwrap();
+        assert_eq!(active_ci.output, OutputTarget::Active);
+
+        let edp = Cli::parse(["--output", "eDP-1"].into_iter().map(str::to_owned)).unwrap();
+        assert_eq!(edp.output, OutputTarget::Connector("eDP-1".to_owned()));
+
+        let dp = Cli::parse(["--output=DP-1"].into_iter().map(str::to_owned)).unwrap();
+        assert_eq!(dp.output, OutputTarget::Connector("DP-1".to_owned()));
+
+        assert!(Cli::parse(["--output".to_owned()]).is_err());
+        assert!(Cli::parse(["--output=".to_owned()]).is_err());
+        assert!(Cli::parse(["--output".to_owned(), "   ".to_owned()]).is_err());
     }
 
     #[test]
