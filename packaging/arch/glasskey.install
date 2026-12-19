@@ -1,0 +1,23 @@
+# shellcheck shell=bash
+# Package hooks for glasskey.
+
+post_install() {
+  systemctl daemon-reload
+  systemctl reload dbus.service >/dev/null 2>&1 || true
+  systemctl enable --now glasskeyd.service
+}
+
+post_upgrade() {
+  systemctl daemon-reload
+  systemctl reload dbus.service >/dev/null 2>&1 || true
+  systemctl try-restart glasskeyd.service
+}
+
+pre_remove() {
+  systemctl disable --now glasskeyd.service >/dev/null 2>&1 || true
+}
+
+post_remove() {
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl reload dbus.service >/dev/null 2>&1 || true
+}

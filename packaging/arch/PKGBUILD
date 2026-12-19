@@ -1,0 +1,55 @@
+# Maintainer: Võ Trí Hiệu <hieu981.vn@gmail.com>
+#
+# Local Arch package built from this repository (no network source fetch).
+# Build:   cd packaging/arch && makepkg -f
+# Install: sudo pacman -U glasskey-*.pkg.tar.zst
+
+pkgname=glasskey
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Pure Rust Optical Liquid Glass virtual keyboard for Linux"
+arch=('x86_64')
+url="https://github.com/trihieuvo/GlassKey"
+license=('MIT')
+depends=('glibc' 'gcc-libs' 'wayland' 'libxkbcommon' 'polkit' 'dbus')
+makedepends=('cargo')
+optdepends=(
+  'vulkan-icd-loader: GPU rendering via wgpu for true transparency and blur (falls back to tiny-skia)'
+  'mesa: OpenGL/EGL fallback backend for wgpu'
+  'fcitx5: input method indicator and switcher button'
+)
+install=glasskey.install
+source=()
+sha256sums=()
+
+_repo_dir="$(cd "$startdir/../.." && pwd)"
+
+build() {
+  cd "$_repo_dir"
+  # Build from the local checkout; --locked never updates Cargo.lock.
+  CARGO_TARGET_DIR="$_repo_dir/target" cargo build --release --locked
+}
+
+package() {
+  cd "$_repo_dir"
+
+  for bin in glasskeyd glasskey-ui; do
+    install -Dm755 "target/release/$bin" "$pkgdir/usr/bin/$bin"
+  done
+
+  install -d "$pkgdir/usr/lib/systemd/system"
+  sed 's|/usr/local/bin/|/usr/bin/|g' packaging/glasskeyd.service \
+    > "$pkgdir/usr/lib/systemd/system/glasskeyd.service"
+  chmod 644 "$pkgdir/usr/lib/systemd/system/glasskeyd.service"
+
+  install -Dm644 packaging/io.github.glasskey.conf \
+    "$pkgdir/usr/share/dbus-1/system.d/io.github.glasskey.conf"
+
+  install -Dm644 packaging/io.github.glasskey.policy \
+    "$pkgdir/usr/share/polkit-1/actions/io.github.glasskey.policy"
+
+  install -Dm644 packaging/glasskey.desktop \
+    "$pkgdir/usr/share/applications/glasskey.desktop"
+
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

@@ -1,0 +1,565 @@
+//! Design tokens and widget styles for GlassKey's Pure Achromatic Optical Liquid Glass
+//! aesthetic (matching DeckPanel Style 1 + Focus C).
+//!
+//! - When Wayland compositor blur (`ext_background_effect_v1`) is active on `wgpu`,
+//!   translucent smoked obsidian glass (`α 0.55–0.62`) refracts the scene behind.
+//! - Without blur (GNOME, X11, VMs, or CPU `tiny-skia`), surfaces step up to deep
+//!   high-contrast smoked obsidian (`α 0.85–0.90`).
+//! - Zero blue color bias anywhere: active modifiers and layer lenses use pure frosted
+//!   crystal white and optical light/depth physics.
+
+use iced::{
+    Background, Border, Color, Degrees, Gradient, Padding, Radians, Shadow, Theme, Vector, border,
+    gradient::Linear,
+    widget::{button, container},
+};
+
+// ---------------------------------------------------------------------------
+// Layout & spacing tokens
+// ---------------------------------------------------------------------------
+
+/// Visual margin between the floating keyboard dock and left/right/bottom screen edges.
+pub const SCREEN_MARGIN: f32 = 14.0;
+/// Shadow apron padding inside the layer surface when running on `wgpu`.
+/// Left/right/bottom match `SCREEN_MARGIN` so the compositor margin drops to 0
+/// while the visible dock edges stay exactly 14 px from the screen edges.
+pub const SHADOW_PAD_TOP: f32 = 26.0;
+pub const SHADOW_PAD_RIGHT: f32 = SCREEN_MARGIN;
+pub const SHADOW_PAD_BOTTOM: f32 = SCREEN_MARGIN;
+pub const SHADOW_PAD_LEFT: f32 = SCREEN_MARGIN;
+/// Compositor margin (top, right, bottom, left) on CPU `tiny-skia` fallback.
+pub const LAYER_MARGIN: i32 = SCREEN_MARGIN as i32;
+
+/// Visual height of the floating keyboard dock (excluding shadow apron).
+pub const DOCK_HEIGHT: f32 = 292.0;
+/// Default floating preview window width (matches 1280×720 minus 14px left/right margins).
+pub const FLOATING_WIDTH: f32 = 1280.0 - SCREEN_MARGIN * 2.0;
+/// Layer surface height on `wgpu` including top/bottom shadow apron.
+pub const LAYER_SURFACE_HEIGHT_GPU: u32 =
+    (DOCK_HEIGHT + SHADOW_PAD_TOP + SHADOW_PAD_BOTTOM) as u32;
+
+pub const DOCK_PAD: Padding = Padding {
+    top: 8.0,
+    right: 12.0,
+    bottom: 10.0,
+    left: 12.0,
+};
+pub const TOP_BAR_HEIGHT: f32 = 36.0;
+pub const KEY_GAP: f32 = 5.0;
+pub const ROW_GAP: f32 = 5.0;
+pub const SECTION_GAP: f32 = 8.0;
+
+// ---------------------------------------------------------------------------
+// Concentric corner radii
+// ---------------------------------------------------------------------------
+
+pub const RADIUS_DOCK: f32 = 16.0;
+pub const RADIUS_KEY: f32 = 8.0;
+pub const RADIUS_TRACK: f32 = 9.0;
+pub const RADIUS_PILL: f32 = 7.0;
+pub const RADIUS_BANNER: f32 = 8.0;
+pub const RADIUS_FULL: f32 = 999.0;
+
+// ---------------------------------------------------------------------------
+// Color palette (Pure Achromatic Optical Liquid Glass — Zero Blue Bias)
+// ---------------------------------------------------------------------------
+
+pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> Color {
+    Color::from_rgba8(r, g, b, a)
+}
+
+// Pure frosted crystal white (active sticky modifiers, CapsLock)
+pub const CRYSTAL_ACTIVE: Color = rgba(255, 255, 255, 0.92);
+pub const CRYSTAL_HOVER: Color = rgba(255, 255, 255, 0.98);
+pub const CRYSTAL_PRESSED: Color = rgba(226, 226, 228, 0.88);
+/// Dark obsidian ink `#0c0f16` on frosted crystal white keys/badges.
+pub const ON_CRYSTAL: Color = rgba(12, 15, 22, 1.0);
+
+// Smoked obsidian glass: fallback without compositor blur (α 0.85–0.90).
+pub const SHELL_TOP: Color = rgba(22, 22, 24, 0.85);
+pub const SHELL_MID: Color = rgba(12, 12, 14, 0.90);
+pub const SHELL_BOT: Color = rgba(17, 17, 19, 0.86);
+
+// Smoked obsidian glass: active Wayland compositor blur (α 0.55–0.62).
+pub const SHELL_BLUR_TOP: Color = rgba(16, 16, 18, 0.55);
+pub const SHELL_BLUR_MID: Color = rgba(10, 10, 12, 0.62);
+pub const SHELL_BLUR_BOT: Color = rgba(14, 14, 16, 0.57);
+
+// Alphanumeric glass keys (tactile translucent frosted glass)
+pub const KEY_ALPHA_TOP: Color = rgba(255, 255, 255, 0.10);
+pub const KEY_ALPHA_BOT: Color = rgba(255, 255, 255, 0.045);
+pub const KEY_ALPHA_HOVER_TOP: Color = rgba(255, 255, 255, 0.18);
+pub const KEY_ALPHA_HOVER_BOT: Color = rgba(255, 255, 255, 0.085);
+pub const KEY_ALPHA_PRESSED: Color = rgba(255, 255, 255, 0.28);
+
+// Special / modifier / arrow keys (deeper recessed smoked glass)
+pub const KEY_SPECIAL_BG: Color = rgba(0, 0, 0, 0.30);
+pub const KEY_SPECIAL_HOVER: Color = rgba(255, 255, 255, 0.11);
+pub const KEY_SPECIAL_PRESSED: Color = rgba(255, 255, 255, 0.20);
+
+// Recessed tracks & utility pills
+pub const TRACK_BG: Color = rgba(0, 0, 0, 0.38);
+pub const GLASS_LENS_TOP: Color = rgba(255, 255, 255, 0.23);
+pub const GLASS_LENS_BOT: Color = rgba(255, 255, 255, 0.12);
+pub const GLASS_LENS_HOVER_TOP: Color = rgba(255, 255, 255, 0.29);
+pub const GLASS_LENS_HOVER_BOT: Color = rgba(255, 255, 255, 0.16);
+pub const GLASS_PILL: Color = rgba(255, 255, 255, 0.075);
+pub const GLASS_PILL_HOVER: Color = rgba(255, 255, 255, 0.15);
+pub const GLASS_PILL_PRESSED: Color = rgba(255, 255, 255, 0.05);
+
+// Hairline rims
+pub const RIM_KEY_ALPHA: Color = rgba(255, 255, 255, 0.14);
+pub const RIM_KEY_ALPHA_HOVER: Color = rgba(255, 255, 255, 0.30);
+pub const RIM_KEY_SPECIAL: Color = rgba(255, 255, 255, 0.10);
+pub const RIM_KEY_SPECIAL_HOVER: Color = rgba(255, 255, 255, 0.22);
+pub const RIM_TRACK: Color = rgba(255, 255, 255, 0.085);
+pub const RIM_LENS: Color = rgba(255, 255, 255, 0.44);
+pub const RIM_PILL: Color = rgba(255, 255, 255, 0.12);
+pub const RIM_CRYSTAL: Color = rgba(255, 255, 255, 0.96);
+
+// Text hierarchy (pure achromatic grayscale — zero blue bias)
+pub const TEXT_PRIMARY: Color = rgba(252, 252, 252, 0.98);
+pub const TEXT_SECONDARY: Color = rgba(222, 222, 222, 0.90);
+pub const TEXT_MUTED: Color = rgba(188, 188, 188, 0.72);
+pub const TEXT_HINT: Color = rgba(208, 208, 208, 0.56);
+
+// Restrained status tones (offline banner only)
+pub const WARN_TEXT: Color = rgba(251, 191, 74, 1.0);
+pub const WARN_BG: Color = rgba(251, 191, 74, 0.14);
+pub const WARN_BORDER: Color = rgba(251, 191, 74, 0.38);
+
+pub const DANGER_TEXT: Color = rgba(255, 114, 128, 1.0);
+pub const DANGER_SOFT_HOVER: Color = rgba(255, 107, 122, 0.24);
+pub const DANGER_BORDER: Color = rgba(255, 114, 128, 0.40);
+
+// GPU-only dock shadow (`iced_tiny_skia` 0.14.1 ignores clip_mask on quad shadows).
+pub const DOCK_SHADOW_GPU: Shadow = Shadow {
+    color: rgba(0, 0, 0, 0.48),
+    offset: Vector::new(0.0, 10.0),
+    blur_radius: 26.0,
+};
+
+pub const fn dock_shadow(is_gpu: bool) -> Shadow {
+    if is_gpu {
+        DOCK_SHADOW_GPU
+    } else {
+        Shadow {
+            color: Color::TRANSPARENT,
+            offset: Vector::ZERO,
+            blur_radius: 0.0,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gradients
+// ---------------------------------------------------------------------------
+
+fn linear(css_deg: f32, stops: &[(f32, Color)]) -> Background {
+    let mut grad = Linear::new(Radians::from(Degrees(css_deg)));
+    for &(offset, color) in stops {
+        grad = grad.add_stop(offset, color);
+    }
+    Background::Gradient(Gradient::Linear(grad))
+}
+
+pub fn shell_bg(blur_active: bool) -> Background {
+    if blur_active {
+        linear(
+            165.0,
+            &[
+                (0.0, SHELL_BLUR_TOP),
+                (0.55, SHELL_BLUR_MID),
+                (1.0, SHELL_BLUR_BOT),
+            ],
+        )
+    } else {
+        linear(
+            165.0,
+            &[(0.0, SHELL_TOP), (0.55, SHELL_MID), (1.0, SHELL_BOT)],
+        )
+    }
+}
+
+pub fn alpha_key_bg(hovered: bool) -> Background {
+    if hovered {
+        linear(
+            180.0,
+            &[(0.0, KEY_ALPHA_HOVER_TOP), (1.0, KEY_ALPHA_HOVER_BOT)],
+        )
+    } else {
+        linear(180.0, &[(0.0, KEY_ALPHA_TOP), (1.0, KEY_ALPHA_BOT)])
+    }
+}
+
+pub fn glass_lens_bg(hovered: bool) -> Background {
+    if hovered {
+        linear(
+            180.0,
+            &[(0.0, GLASS_LENS_HOVER_TOP), (1.0, GLASS_LENS_HOVER_BOT)],
+        )
+    } else {
+        linear(180.0, &[(0.0, GLASS_LENS_TOP), (1.0, GLASS_LENS_BOT)])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Container styles
+// ---------------------------------------------------------------------------
+
+pub fn dock_outer_style(is_gpu: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: None,
+        border: border::rounded(RADIUS_DOCK),
+        shadow: dock_shadow(is_gpu),
+        ..container::Style::default()
+    }
+}
+
+pub fn dock_inner_style(blur_active: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: Some(shell_bg(blur_active)),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: RADIUS_DOCK.into(),
+        },
+        text_color: Some(TEXT_PRIMARY),
+        ..container::Style::default()
+    }
+}
+
+pub fn segmented_track_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(TRACK_BG.into()),
+        border: Border {
+            color: RIM_TRACK,
+            width: 1.0,
+            radius: RADIUS_TRACK.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+pub fn mod_badge_style(locked: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: Some(
+            if locked {
+                CRYSTAL_ACTIVE
+            } else {
+                rgba(255, 255, 255, 0.20)
+            }
+            .into(),
+        ),
+        border: Border {
+            color: if locked { RIM_CRYSTAL } else { RIM_LENS },
+            width: 1.0,
+            radius: RADIUS_FULL.into(),
+        },
+        text_color: Some(if locked { ON_CRYSTAL } else { TEXT_PRIMARY }),
+        ..container::Style::default()
+    }
+}
+
+pub fn status_banner_style(is_preview: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| {
+        if is_preview {
+            container::Style {
+                background: Some(rgba(255, 255, 255, 0.07).into()),
+                border: Border {
+                    color: rgba(255, 255, 255, 0.14),
+                    width: 1.0,
+                    radius: RADIUS_BANNER.into(),
+                },
+                text_color: Some(TEXT_SECONDARY),
+                ..container::Style::default()
+            }
+        } else {
+            container::Style {
+                background: Some(WARN_BG.into()),
+                border: Border {
+                    color: WARN_BORDER,
+                    width: 1.0,
+                    radius: RADIUS_BANNER.into(),
+                },
+                text_color: Some(WARN_TEXT),
+                ..container::Style::default()
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Keycap & utility button styles
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyStyleKind {
+    Alpha,
+    Special,
+    ActiveCrystal,
+}
+
+pub fn key_button_style(kind: KeyStyleKind) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let hovered = matches!(status, button::Status::Hovered);
+        let pressed = matches!(status, button::Status::Pressed);
+
+        let (bg, border_color, text_color) = match kind {
+            KeyStyleKind::Alpha => {
+                let bg = if pressed {
+                    Background::Color(KEY_ALPHA_PRESSED)
+                } else {
+                    alpha_key_bg(hovered)
+                };
+                let rim = if pressed {
+                    RIM_LENS
+                } else if hovered {
+                    RIM_KEY_ALPHA_HOVER
+                } else {
+                    RIM_KEY_ALPHA
+                };
+                (bg, rim, TEXT_PRIMARY)
+            }
+            KeyStyleKind::Special => {
+                let bg = if pressed {
+                    Background::Color(KEY_SPECIAL_PRESSED)
+                } else if hovered {
+                    Background::Color(KEY_SPECIAL_HOVER)
+                } else {
+                    Background::Color(KEY_SPECIAL_BG)
+                };
+                let rim = if pressed {
+                    RIM_LENS
+                } else if hovered {
+                    RIM_KEY_SPECIAL_HOVER
+                } else {
+                    RIM_KEY_SPECIAL
+                };
+                (
+                    bg,
+                    rim,
+                    if hovered || pressed {
+                        TEXT_PRIMARY
+                    } else {
+                        TEXT_SECONDARY
+                    },
+                )
+            }
+            KeyStyleKind::ActiveCrystal => {
+                let bg = if pressed {
+                    Background::Color(CRYSTAL_PRESSED)
+                } else if hovered {
+                    Background::Color(CRYSTAL_HOVER)
+                } else {
+                    Background::Color(CRYSTAL_ACTIVE)
+                };
+                (bg, RIM_CRYSTAL, ON_CRYSTAL)
+            }
+        };
+
+        button::Style {
+            background: Some(bg),
+            text_color,
+            border: Border {
+                color: border_color,
+                width: 1.0,
+                radius: RADIUS_KEY.into(),
+            },
+            shadow: Shadow::default(),
+            snap: true,
+        }
+    }
+}
+
+pub fn segment_button_style(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let hovered = matches!(status, button::Status::Hovered);
+        let pressed = matches!(status, button::Status::Pressed);
+        let (bg, border_color, border_width, text_color) = if selected {
+            let bg = if pressed {
+                Background::Color(rgba(255, 255, 255, 0.16))
+            } else {
+                glass_lens_bg(hovered)
+            };
+            (bg, RIM_LENS, 1.0, TEXT_PRIMARY)
+        } else if pressed {
+            (
+                Background::Color(GLASS_PILL_PRESSED),
+                Color::TRANSPARENT,
+                0.0,
+                TEXT_PRIMARY,
+            )
+        } else if hovered {
+            (
+                Background::Color(rgba(255, 255, 255, 0.08)),
+                rgba(255, 255, 255, 0.14),
+                1.0,
+                TEXT_PRIMARY,
+            )
+        } else {
+            (
+                Background::Color(Color::TRANSPARENT),
+                Color::TRANSPARENT,
+                0.0,
+                TEXT_MUTED,
+            )
+        };
+
+        button::Style {
+            background: Some(bg),
+            text_color,
+            border: Border {
+                color: border_color,
+                width: border_width,
+                radius: RADIUS_PILL.into(),
+            },
+            shadow: Shadow::default(),
+            snap: true,
+        }
+    }
+}
+
+pub fn utility_pill_style(danger_hover: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let hovered = matches!(status, button::Status::Hovered);
+        let pressed = matches!(status, button::Status::Pressed);
+
+        let (bg, border_color, text_color) = if danger_hover && (hovered || pressed) {
+            (
+                if pressed {
+                    rgba(255, 107, 122, 0.16)
+                } else {
+                    DANGER_SOFT_HOVER
+                },
+                DANGER_BORDER,
+                DANGER_TEXT,
+            )
+        } else {
+            (
+                if pressed {
+                    GLASS_PILL_PRESSED
+                } else if hovered {
+                    GLASS_PILL_HOVER
+                } else {
+                    GLASS_PILL
+                },
+                if hovered { RIM_KEY_SPECIAL_HOVER } else { RIM_PILL },
+                if hovered {
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_SECONDARY
+                },
+            )
+        };
+
+        button::Style {
+            background: Some(bg.into()),
+            text_color,
+            border: Border {
+                color: border_color,
+                width: 1.0,
+                radius: RADIUS_PILL.into(),
+            },
+            shadow: Shadow::default(),
+            snap: true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn relative_luminance(c: Color) -> f32 {
+        fn channel(v: f32) -> f32 {
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b)
+    }
+
+    fn contrast_ratio(a: Color, b: Color) -> f32 {
+        let l1 = relative_luminance(a);
+        let l2 = relative_luminance(b);
+        let (hi, lo) = if l1 > l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    fn composite_over(fg: Color, bg: Color) -> Color {
+        Color::from_rgba(
+            fg.r * fg.a + bg.r * (1.0 - fg.a),
+            fg.g * fg.a + bg.g * (1.0 - fg.a),
+            fg.b * fg.a + bg.b * (1.0 - fg.a),
+            1.0,
+        )
+    }
+
+    #[test]
+    fn glass_alpha_ranges_match_spec() {
+        for c in [SHELL_BLUR_TOP, SHELL_BLUR_MID, SHELL_BLUR_BOT] {
+            assert!(
+                (0.55..=0.62).contains(&c.a),
+                "blur surface alpha {} out of 0.55..=0.62",
+                c.a
+            );
+        }
+        for c in [SHELL_TOP, SHELL_MID, SHELL_BOT] {
+            assert!(
+                (0.85..=0.90).contains(&c.a),
+                "fallback surface alpha {} out of 0.85..=0.90",
+                c.a
+            );
+        }
+        assert!((CRYSTAL_ACTIVE.a - 0.92).abs() < 0.001);
+        assert_eq!(ON_CRYSTAL, Color::from_rgba8(0x0c, 0x0f, 0x16, 1.0));
+    }
+
+    #[test]
+    fn palette_is_achromatic_without_blue_bias() {
+        for (name, c) in [
+            ("SHELL_TOP", SHELL_TOP),
+            ("SHELL_MID", SHELL_MID),
+            ("SHELL_BOT", SHELL_BOT),
+            ("SHELL_BLUR_TOP", SHELL_BLUR_TOP),
+            ("SHELL_BLUR_MID", SHELL_BLUR_MID),
+            ("SHELL_BLUR_BOT", SHELL_BLUR_BOT),
+            ("CRYSTAL_ACTIVE", CRYSTAL_ACTIVE),
+            ("KEY_ALPHA_TOP", KEY_ALPHA_TOP),
+            ("KEY_SPECIAL_BG", KEY_SPECIAL_BG),
+            ("TEXT_PRIMARY", TEXT_PRIMARY),
+            ("TEXT_SECONDARY", TEXT_SECONDARY),
+        ] {
+            assert!(
+                (c.b - c.r) <= 0.015,
+                "{name} has blue color bias: r={} b={}",
+                c.r,
+                c.b
+            );
+        }
+    }
+
+    #[test]
+    fn text_contrast_ratios_are_crisp() {
+        let dark_bg = composite_over(SHELL_MID, Color::BLACK);
+        let light_bg = composite_over(CRYSTAL_ACTIVE, dark_bg);
+
+        assert!(
+            contrast_ratio(TEXT_PRIMARY, dark_bg) >= 14.0,
+            "primary text contrast on obsidian too low"
+        );
+        assert!(
+            contrast_ratio(ON_CRYSTAL, light_bg) >= 14.0,
+            "obsidian ink contrast on crystal white too low"
+        );
+        // Even over a pure white background, fallback smoked obsidian stays readable.
+        let worst_case_bg = composite_over(SHELL_MID, Color::WHITE);
+        assert!(
+            contrast_ratio(TEXT_PRIMARY, worst_case_bg) >= 12.0,
+            "fallback contrast over white wallpaper too low"
+        );
+    }
+}

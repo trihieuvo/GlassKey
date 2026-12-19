@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=GlassKey
+Comment=Optical Liquid Glass virtual keyboard for Linux
+Exec=glasskey-ui --toggle
+Icon=input-keyboard
+Terminal=false
+Categories=Utility;Accessibility;
+Keywords=keyboard;osk;virtual;touch;
