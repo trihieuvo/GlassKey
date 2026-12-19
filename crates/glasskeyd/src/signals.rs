@@ -1,6 +1,6 @@
 //! Shutdown signal handling and D-Bus `NameOwnerChanged` watcher.
 
-use std::{io, sync::Arc};
+use std::{io, sync::Arc, time::Duration};
 
 use futures_channel::oneshot;
 use futures_util::stream::StreamExt;
@@ -54,11 +54,37 @@ pub fn shutdown_signal() -> impl std::future::Future<Output = ()> + Send + 'stat
 }
 
 /// Watches `org.freedesktop.DBus.NameOwnerChanged` and releases any keys held by
-/// disconnected callers.
+/// disconnected callers, retrying with bounded backoff on transient errors.
 pub async fn watch_name_owner_changed(service: Arc<Service>, conn: Connection) {
-    if let Err(err) = watch_name_owner_changed_once(&service, &conn).await {
-        eprintln!("glasskeyd: NameOwnerChanged watcher: {err}");
+    const INITIAL_BACKOFF: Duration = Duration::from_millis(500);
+    const MAX_BACKOFF: Duration = Duration::from_secs(2);
+
+    let mut backoff = INITIAL_BACKOFF;
+    loop {
+        match watch_name_owner_changed_once(&service, &conn).await {
+            Ok(()) => {
+                eprintln!("glasskeyd: NameOwnerChanged stream ended; restarting watcher");
+                backoff = INITIAL_BACKOFF;
+            }
+            Err(err) => {
+                eprintln!(
+                    "glasskeyd: NameOwnerChanged watcher: {err}; retrying in {} ms",
+                    backoff.as_millis()
+                );
+            }
+        }
+        async_sleep(backoff).await;
+        backoff = (backoff * 2).min(MAX_BACKOFF);
     }
+}
+
+async fn async_sleep(duration: Duration) {
+    let (tx, rx) = oneshot::channel();
+    std::thread::spawn(move || {
+        std::thread::sleep(duration);
+        let _ = tx.send(());
+    });
+    let _ = rx.await;
 }
 
 async fn watch_name_owner_changed_once(service: &Service, conn: &Connection) -> zbus::Result<()> {

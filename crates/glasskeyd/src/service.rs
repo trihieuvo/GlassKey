@@ -2,15 +2,20 @@
 //! per-sender pressed-key tracking with automatic release on disconnect/shutdown.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fmt, io,
+    path::PathBuf,
     sync::Mutex,
 };
 
+use futures_channel::oneshot;
 use glasskey_core::is_supported_keycode;
 
 use crate::{
-    intercept::{INTERCEPT_ALL, normalize_saved_mode},
+    intercept::{
+        INTERCEPT_ALL, INTERCEPT_MODE_FILE, INTERCEPT_PASS, clear_saved_mode, load_saved_mode,
+        normalize_saved_mode, persist_saved_mode,
+    },
     traits::{AuthBackend, InterceptBackend, KeyDevice},
 };
 
@@ -51,6 +56,67 @@ impl From<ServiceError> for zbus::fdo::Error {
     }
 }
 
+#[derive(Default)]
+struct AsyncMutexState {
+    locked: bool,
+    waiters: VecDeque<oneshot::Sender<()>>,
+}
+
+/// Tiny zero-dependency FIFO async mutex used to serialize InputPlumber intercept transitions.
+struct AsyncMutex {
+    state: Mutex<AsyncMutexState>,
+}
+
+impl AsyncMutex {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(AsyncMutexState::default()),
+        }
+    }
+
+    async fn lock(&self) -> AsyncMutexGuard<'_> {
+        loop {
+            let rx = {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !state.locked {
+                    state.locked = true;
+                    return AsyncMutexGuard { mutex: self };
+                }
+                let (tx, rx) = oneshot::channel();
+                state.waiters.push_back(tx);
+                rx
+            };
+            if rx.await.is_ok() {
+                return AsyncMutexGuard { mutex: self };
+            }
+        }
+    }
+}
+
+struct AsyncMutexGuard<'a> {
+    mutex: &'a AsyncMutex,
+}
+
+impl Drop for AsyncMutexGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .mutex
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while let Some(waiter) = state.waiters.pop_front() {
+            if waiter.send(()).is_ok() {
+                // Ownership transfers directly to the woken waiter.
+                return;
+            }
+        }
+        state.locked = false;
+    }
+}
+
 #[derive(Debug, Default)]
 struct InterceptState {
     owners: HashSet<String>,
@@ -63,8 +129,10 @@ pub struct Service {
     auth: Box<dyn AuthBackend>,
     device: Box<dyn KeyDevice>,
     intercept: Box<dyn InterceptBackend>,
+    intercept_mode_file: Option<PathBuf>,
     pressed_by_sender: Mutex<HashMap<String, Vec<u16>>>,
     intercept_state: Mutex<InterceptState>,
+    intercept_lock: AsyncMutex,
 }
 
 impl Service {
@@ -73,13 +141,46 @@ impl Service {
         device: Box<dyn KeyDevice>,
         intercept: Box<dyn InterceptBackend>,
     ) -> Self {
+        Self::with_mode_file(
+            auth,
+            device,
+            intercept,
+            Some(PathBuf::from(INTERCEPT_MODE_FILE)),
+        )
+    }
+
+    pub fn with_mode_file(
+        auth: Box<dyn AuthBackend>,
+        device: Box<dyn KeyDevice>,
+        intercept: Box<dyn InterceptBackend>,
+        intercept_mode_file: Option<PathBuf>,
+    ) -> Self {
         Self {
             auth,
             device,
             intercept,
+            intercept_mode_file,
             pressed_by_sender: Mutex::new(HashMap::new()),
             intercept_state: Mutex::new(InterceptState::default()),
+            intercept_lock: AsyncMutex::new(),
         }
+    }
+
+    /// Restores InputPlumber `InterceptMode` at startup if a previous crash left it stuck in `2`.
+    pub async fn recover_intercept_on_startup(&self) -> io::Result<()> {
+        let _guard = self.intercept_lock.lock().await;
+        if self.intercept.read_mode().await == Some(INTERCEPT_ALL) {
+            let baseline = self
+                .intercept_mode_file
+                .as_deref()
+                .and_then(load_saved_mode)
+                .unwrap_or(INTERCEPT_PASS);
+            self.intercept.set_mode(baseline).await?;
+            if let Some(path) = self.intercept_mode_file.as_deref() {
+                clear_saved_mode(path);
+            }
+        }
+        Ok(())
     }
 
     pub async fn key_sequence(
@@ -103,27 +204,42 @@ impl Service {
             .pressed_by_sender
             .lock()
             .map_err(|_| io::Error::other("pressed-keys lock poisoned"))?;
-        self.device.emit_events(&events)?;
 
-        let held = pressed.entry(sender.to_owned()).or_default();
+        // Isolate key-up events per sender: only emit key-up when no other sender holds that key.
+        let mut sender_held = pressed.get(sender).cloned().unwrap_or_default();
+        let mut to_emit = Vec::with_capacity(events.len());
         for &(code, is_down) in &events {
             if is_down {
-                if !held.contains(&code) {
-                    held.push(code);
+                to_emit.push((code, true));
+                if !sender_held.contains(&code) {
+                    sender_held.push(code);
                 }
             } else {
-                held.retain(|&c| c != code);
+                sender_held.retain(|&c| c != code);
+                let held_by_other = pressed
+                    .iter()
+                    .any(|(other, keys)| other != sender && keys.contains(&code));
+                if !held_by_other {
+                    to_emit.push((code, false));
+                }
             }
         }
-        if held.is_empty() {
+
+        if !to_emit.is_empty() {
+            self.device.emit_events(&to_emit)?;
+        }
+
+        if sender_held.is_empty() {
             pressed.remove(sender);
+        } else {
+            pressed.insert(sender.to_owned(), sender_held);
         }
         Ok(())
     }
 
     pub async fn release_all(&self, sender: &str) -> Result<(), ServiceError> {
         self.ensure_authorized(sender).await?;
-        self.release_every_held_key()?;
+        self.on_sender_disconnected(sender)?;
         Ok(())
     }
 
@@ -135,49 +251,41 @@ impl Service {
     ) -> Result<(), ServiceError> {
         self.ensure_authorized(sender).await?;
         if enabled {
-            let need_read = {
+            let _guard = self.intercept_lock.lock().await;
+            let (already_owner, is_empty) = {
                 let state = self
                     .intercept_state
                     .lock()
                     .map_err(|_| io::Error::other("intercept-state lock poisoned"))?;
-                if state.owners.contains(sender) {
-                    return Ok(());
+                (state.owners.contains(sender), state.owners.is_empty())
+            };
+            if already_owner {
+                return Ok(());
+            }
+
+            if is_empty {
+                let baseline = normalize_saved_mode(self.intercept.read_mode().await);
+                if let Some(path) = self.intercept_mode_file.as_deref() {
+                    persist_saved_mode(path, baseline);
                 }
-                state.owners.is_empty()
-            };
-
-            let candidate_mode = if need_read {
-                Some(normalize_saved_mode(self.intercept.read_mode().await))
-            } else {
-                None
-            };
-
-            let should_enable = {
+                if let Err(err) = self.intercept.set_mode(INTERCEPT_ALL).await {
+                    if let Some(path) = self.intercept_mode_file.as_deref() {
+                        clear_saved_mode(path);
+                    }
+                    return Err(ServiceError::Io(err));
+                }
                 let mut state = self
                     .intercept_state
                     .lock()
                     .map_err(|_| io::Error::other("intercept-state lock poisoned"))?;
-                if state.owners.contains(sender) {
-                    return Ok(());
-                }
-                let was_empty = state.owners.is_empty();
+                state.saved_mode = Some(baseline);
                 state.owners.insert(sender.to_owned());
-                if was_empty {
-                    state.saved_mode = Some(candidate_mode.unwrap_or(0));
-                }
-                was_empty
-            };
-
-            if should_enable && let Err(err) = self.intercept.set_mode(INTERCEPT_ALL).await {
+            } else {
                 let mut state = self
                     .intercept_state
                     .lock()
                     .map_err(|_| io::Error::other("intercept-state lock poisoned"))?;
-                state.owners.remove(sender);
-                if state.owners.is_empty() {
-                    state.saved_mode = None;
-                }
-                return Err(ServiceError::Io(err));
+                state.owners.insert(sender.to_owned());
             }
             Ok(())
         } else {
@@ -187,29 +295,58 @@ impl Service {
     }
 
     /// Releases an intercept hold owned by `sender` and restores the saved mode
-    /// if `sender` was the last remaining owner.
+    /// if `sender` was the last remaining owner. If `owners` is already empty but
+    /// live `InterceptMode` is still stuck at `2`, restores the persisted baseline (or `1`).
     pub async fn release_intercept_for_sender(&self, sender: &str) -> io::Result<()> {
-        let restore_mode = {
+        let _guard = self.intercept_lock.lock().await;
+        let (restore_mode, check_orphaned) = {
             let mut state = self
                 .intercept_state
                 .lock()
                 .map_err(|_| io::Error::other("intercept-state lock poisoned"))?;
             let removed = state.owners.remove(sender);
             if removed && state.owners.is_empty() {
-                state.saved_mode.take()
+                (state.saved_mode.take(), false)
+            } else if !removed && state.owners.is_empty() {
+                (None, true)
             } else {
-                None
+                (None, false)
             }
         };
+
         if let Some(mode) = restore_mode {
-            self.intercept.set_mode(mode).await?;
+            if let Err(err) = self.intercept.set_mode(mode).await {
+                let mut state = self
+                    .intercept_state
+                    .lock()
+                    .map_err(|_| io::Error::other("intercept-state lock poisoned"))?;
+                if state.owners.is_empty() {
+                    state.saved_mode = Some(mode);
+                }
+                return Err(err);
+            }
+            if let Some(path) = self.intercept_mode_file.as_deref() {
+                clear_saved_mode(path);
+            }
+        } else if check_orphaned && self.intercept.read_mode().await == Some(INTERCEPT_ALL) {
+            let baseline = self
+                .intercept_mode_file
+                .as_deref()
+                .and_then(load_saved_mode)
+                .unwrap_or(INTERCEPT_PASS);
+            self.intercept.set_mode(baseline).await?;
+            if let Some(path) = self.intercept_mode_file.as_deref() {
+                clear_saved_mode(path);
+            }
         }
         Ok(())
     }
 
-    /// Restores the saved InputPlumber `InterceptMode` on daemon shutdown if any owner remained.
+    /// Restores the saved InputPlumber `InterceptMode` on daemon shutdown if any owner remained
+    /// or if live mode is still stuck in `2`.
     pub async fn restore_intercept_on_shutdown(&self) -> io::Result<()> {
-        let restore_mode = {
+        let _guard = self.intercept_lock.lock().await;
+        let saved_mode = {
             let mut state = self
                 .intercept_state
                 .lock()
@@ -217,8 +354,25 @@ impl Service {
             state.owners.clear();
             state.saved_mode.take()
         };
-        if let Some(mode) = restore_mode {
+
+        let target_mode = if let Some(mode) = saved_mode {
+            Some(mode)
+        } else if self.intercept.read_mode().await == Some(INTERCEPT_ALL) {
+            Some(
+                self.intercept_mode_file
+                    .as_deref()
+                    .and_then(load_saved_mode)
+                    .unwrap_or(INTERCEPT_PASS),
+            )
+        } else {
+            None
+        };
+
+        if let Some(mode) = target_mode {
             self.intercept.set_mode(mode).await?;
+            if let Some(path) = self.intercept_mode_file.as_deref() {
+                clear_saved_mode(path);
+            }
         }
         Ok(())
     }
@@ -377,14 +531,29 @@ mod tests {
         allowed: bool,
         initial_mode: Option<u32>,
     ) -> (Service, Arc<RecordingDevice>, Arc<RecordingIntercept>) {
+        make_service_with_intercept_file(allowed, initial_mode, None)
+    }
+
+    fn make_service_with_intercept_file(
+        allowed: bool,
+        initial_mode: Option<u32>,
+        mode_file: Option<PathBuf>,
+    ) -> (Service, Arc<RecordingDevice>, Arc<RecordingIntercept>) {
         let recorder = Arc::new(RecordingDevice::default());
         let intercept = RecordingIntercept::new(initial_mode);
-        let service = Service::new(
+        let service = Service::with_mode_file(
             Box::new(FixedAuth(allowed)),
             Box::new(SharedDevice(recorder.clone())),
             Box::new(SharedIntercept(intercept.clone())),
+            mode_file,
         );
         (service, recorder, intercept)
+    }
+
+    fn temp_mode_file(tag: &str) -> PathBuf {
+        std::env::temp_dir()
+            .join(format!("glasskeyd-svc-{tag}-{}", std::process::id()))
+            .join("intercept-mode")
     }
 
     #[test]
@@ -457,19 +626,31 @@ mod tests {
     }
 
     #[test]
-    fn release_all_and_shutdown_clear_all_stuck_keys() {
+    fn release_all_is_per_sender_and_shutdown_clears_remaining_keys() {
         let (service, recorder) = make_service(true);
 
         zbus::block_on(service.key_sequence(":1.1", vec![(KEY_A, true)])).unwrap();
         zbus::block_on(service.key_sequence(":1.2", vec![(KEY_B, true)])).unwrap();
+
+        // Unknown sender releasing does not drop other senders' held keys.
         zbus::block_on(service.release_all(":1.3")).unwrap();
+        assert_eq!(recorder.flat(), vec![(KEY_A, true), (KEY_B, true)]);
 
-        let events = recorder.flat();
-        assert_eq!(events.len(), 4);
-        assert!(events.contains(&(KEY_A, false)));
-        assert!(events.contains(&(KEY_B, false)));
+        // Releasing :1.1 releases only KEY_A.
+        zbus::block_on(service.release_all(":1.1")).unwrap();
+        assert_eq!(
+            recorder.flat(),
+            vec![(KEY_A, true), (KEY_B, true), (KEY_A, false)]
+        );
 
-        // Calling shutdown after release_all emits nothing extra.
+        // Shutdown clears KEY_B still held by :1.2.
+        service.shutdown().unwrap();
+        assert_eq!(
+            recorder.flat(),
+            vec![(KEY_A, true), (KEY_B, true), (KEY_A, false), (KEY_B, false)]
+        );
+
+        // Calling shutdown again emits nothing extra.
         service.shutdown().unwrap();
         assert_eq!(recorder.flat().len(), 4);
 
@@ -477,6 +658,25 @@ mod tests {
         zbus::block_on(service.key_sequence(":1.4", vec![(KEY_LEFTSHIFT, true)])).unwrap();
         service.shutdown().unwrap();
         assert_eq!(recorder.flat().last(), Some(&(KEY_LEFTSHIFT, false)));
+    }
+
+    #[test]
+    fn key_sequence_isolates_key_up_across_senders() {
+        let (service, recorder) = make_service(true);
+
+        zbus::block_on(service.key_sequence(":1.1", vec![(KEY_A, true)])).unwrap();
+        zbus::block_on(service.key_sequence(":1.2", vec![(KEY_A, true)])).unwrap();
+
+        // Sender 1 sends key-up while Sender 2 still holds KEY_A -> suppress key-up.
+        zbus::block_on(service.key_sequence(":1.1", vec![(KEY_A, false)])).unwrap();
+        assert_eq!(recorder.flat(), vec![(KEY_A, true), (KEY_A, true)]);
+
+        // Sender 2 sends key-up -> now emit key-up.
+        zbus::block_on(service.key_sequence(":1.2", vec![(KEY_A, false)])).unwrap();
+        assert_eq!(
+            recorder.flat(),
+            vec![(KEY_A, true), (KEY_A, true), (KEY_A, false)]
+        );
     }
 
     #[test]
@@ -540,5 +740,118 @@ mod tests {
         zbus::block_on(service.set_input_intercept(":1.7", true)).unwrap();
         zbus::block_on(service.set_input_intercept(":1.7", false)).unwrap();
         assert_eq!(intercept.writes(), vec![INTERCEPT_ALL, 1]);
+    }
+
+    #[test]
+    fn startup_and_orphaned_release_recover_stuck_mode_2() {
+        let mode_file = temp_mode_file("recover");
+        let _ = std::fs::remove_dir_all(mode_file.parent().unwrap());
+
+        // Persisted baseline 0 is restored on startup when live mode is 2.
+        persist_saved_mode(&mode_file, 0);
+        let (service, _rec, intercept) =
+            make_service_with_intercept_file(true, Some(INTERCEPT_ALL), Some(mode_file.clone()));
+        zbus::block_on(service.recover_intercept_on_startup()).unwrap();
+        assert_eq!(intercept.writes(), vec![0]);
+        assert_eq!(load_saved_mode(&mode_file), None);
+
+        // Without persisted file, orphaned live mode 2 falls back to 1 (INTERCEPT_PASS).
+        let (service2, _rec2, intercept2) =
+            make_service_with_intercept_file(true, Some(INTERCEPT_ALL), Some(mode_file.clone()));
+        zbus::block_on(service2.release_intercept_for_sender(":1.unknown")).unwrap();
+        assert_eq!(intercept2.writes(), vec![INTERCEPT_PASS]);
+
+        let _ = std::fs::remove_dir_all(mode_file.parent().unwrap());
+    }
+
+    #[test]
+    fn intercept_persists_baseline_and_clears_on_clean_restore() {
+        let mode_file = temp_mode_file("persist");
+        let _ = std::fs::remove_dir_all(mode_file.parent().unwrap());
+
+        let (service, _rec, _intercept) =
+            make_service_with_intercept_file(true, Some(0), Some(mode_file.clone()));
+        zbus::block_on(service.set_input_intercept(":1.1", true)).unwrap();
+        assert_eq!(load_saved_mode(&mode_file), Some(0));
+
+        zbus::block_on(service.set_input_intercept(":1.1", false)).unwrap();
+        assert_eq!(load_saved_mode(&mode_file), None);
+
+        let _ = std::fs::remove_dir_all(mode_file.parent().unwrap());
+    }
+
+    #[test]
+    fn concurrent_set_input_intercept_is_serialized_single_flight() {
+        struct GatedIntercept {
+            started: Mutex<Option<oneshot::Sender<()>>>,
+            release: Mutex<Option<oneshot::Receiver<()>>>,
+            writes: Mutex<Vec<u32>>,
+        }
+
+        impl InterceptBackend for GatedIntercept {
+            fn read_mode<'a>(&'a self) -> BoxFuture<'a, Option<u32>> {
+                Box::pin(async { Some(1) })
+            }
+
+            fn set_mode<'a>(&'a self, mode: u32) -> BoxFuture<'a, io::Result<()>> {
+                let started = self.started.lock().unwrap().take();
+                let release = self.release.lock().unwrap().take();
+                if let Some(tx) = started {
+                    let _ = tx.send(());
+                }
+                Box::pin(async move {
+                    if let Some(rx) = release {
+                        let _ = rx.await;
+                    }
+                    self.writes.lock().unwrap().push(mode);
+                    Ok(())
+                })
+            }
+        }
+
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let gated = Arc::new(GatedIntercept {
+            started: Mutex::new(Some(started_tx)),
+            release: Mutex::new(Some(release_rx)),
+            writes: Mutex::new(Vec::new()),
+        });
+        struct ArcGated(Arc<GatedIntercept>);
+        impl InterceptBackend for ArcGated {
+            fn read_mode<'a>(&'a self) -> BoxFuture<'a, Option<u32>> {
+                self.0.read_mode()
+            }
+            fn set_mode<'a>(&'a self, mode: u32) -> BoxFuture<'a, io::Result<()>> {
+                self.0.set_mode(mode)
+            }
+        }
+
+        let service = Arc::new(Service::with_mode_file(
+            Box::new(FixedAuth(true)),
+            Box::new(SharedDevice(Arc::new(RecordingDevice::default()))),
+            Box::new(ArcGated(gated.clone())),
+            None,
+        ));
+
+        let s1 = service.clone();
+        let t1 = std::thread::spawn(move || zbus::block_on(s1.set_input_intercept(":1.1", true)));
+        zbus::block_on(started_rx).unwrap();
+
+        let (done2_tx, mut done2_rx) = oneshot::channel();
+        let s2 = service.clone();
+        let t2 = std::thread::spawn(move || {
+            let res = zbus::block_on(s2.set_input_intercept(":1.2", true));
+            let _ = done2_tx.send(res.is_ok());
+        });
+
+        // Give t2 a moment to hit the async mutex; it must NOT finish before t1 completes set_mode(2).
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert!(done2_rx.try_recv().unwrap().is_none());
+
+        release_tx.send(()).unwrap();
+        assert!(t1.join().unwrap().is_ok());
+        t2.join().unwrap();
+        assert_eq!(done2_rx.try_recv().unwrap(), Some(true));
+        assert_eq!(*gated.writes.lock().unwrap(), vec![INTERCEPT_ALL]);
     }
 }

@@ -168,7 +168,7 @@ glasskey-ui [--toggle|--show|--hide] [--backend auto|layer-shell|floating] [--ou
 ## Development & Testing
 
 ```bash
-# Run full workspace unit test suite (66 tests)
+# Run full workspace unit test suite (76 tests)
 cargo test --workspace
 
 # Strict Clippy lint check across all targets

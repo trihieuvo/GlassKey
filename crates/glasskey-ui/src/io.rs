@@ -36,7 +36,10 @@ pub enum IoCommand {
 #[derive(Debug)]
 enum InterceptOwner {
     None,
-    DeckPanel(DeckPanelDaemonProxy<'static>),
+    DeckPanel {
+        proxy: DeckPanelDaemonProxy<'static>,
+        bus_owner: String,
+    },
     GlassKeyd,
 }
 
@@ -199,50 +202,74 @@ async fn worker_loop(
     }
 
     let mut session_conn: Option<Connection> = Connection::session().await.ok();
-    if let Some(conn) = session_conn.as_ref() {
+    let mut im_known = if let Some(conn) = session_conn.as_ref() {
         let info = fcitx::fetch_current_im(conn).await;
+        let present = info.is_some();
         let _ = ui_tx.unbounded_send(Message::FcitxChanged(info));
+        present
     } else {
         let _ = ui_tx.unbounded_send(Message::FcitxChanged(None));
-    }
+        false
+    };
 
     while let Some(cmd) = cmd_rx.next().await {
         match cmd {
             IoCommand::KeySequence(events) => {
-                if no_daemon {
-                    continue;
-                }
-                if daemon_conn.is_none() {
-                    match connect_daemon().await {
-                        Ok(proxy) => {
-                            daemon_conn = Some(proxy);
-                            emit_status(&ui_tx, &mut last_status, DaemonStatus::Online);
+                if !no_daemon {
+                    if daemon_conn.is_none() {
+                        match connect_daemon().await {
+                            Ok(proxy) => {
+                                daemon_conn = Some(proxy);
+                                emit_status(&ui_tx, &mut last_status, DaemonStatus::Online);
+                            }
+                            Err(err) => {
+                                emit_status(&ui_tx, &mut last_status, DaemonStatus::Offline(err));
+                                continue;
+                            }
                         }
-                        Err(err) => {
-                            emit_status(&ui_tx, &mut last_status, DaemonStatus::Offline(err));
-                            continue;
+                    }
+                    if let Some(proxy) = daemon_conn.as_ref() {
+                        match proxy.key_sequence(events).await {
+                            Ok(()) => {
+                                emit_status(&ui_tx, &mut last_status, DaemonStatus::Online);
+                            }
+                            Err(err) => {
+                                let text = err.to_string();
+                                daemon_conn = None;
+                                emit_status(&ui_tx, &mut last_status, DaemonStatus::Offline(text));
+                            }
                         }
                     }
                 }
-                if let Some(proxy) = daemon_conn.as_ref() {
-                    match proxy.key_sequence(events).await {
-                        Ok(()) => {
-                            emit_status(&ui_tx, &mut last_status, DaemonStatus::Online);
-                        }
-                        Err(err) => {
-                            let text = err.to_string();
-                            daemon_conn = None;
-                            emit_status(&ui_tx, &mut last_status, DaemonStatus::Offline(text));
-                        }
+                if !im_known {
+                    if session_conn.is_none() {
+                        session_conn = Connection::session().await.ok();
+                    }
+                    if let Some(conn) = session_conn.as_ref()
+                        && let Some(info) = fcitx::fetch_current_im(conn).await
+                    {
+                        im_known = true;
+                        let _ = ui_tx.unbounded_send(Message::FcitxChanged(Some(info)));
                     }
                 }
             }
             IoCommand::AcquireIntercept => {
-                if no_daemon || intercept_owner.is_active() {
+                if no_daemon {
                     continue;
                 }
-                intercept_owner =
-                    acquire_intercept(&mut daemon_conn, &ui_tx, &mut last_status).await;
+                if intercept_owner.is_active() {
+                    let existing = std::mem::replace(&mut intercept_owner, InterceptOwner::None);
+                    intercept_owner = verify_or_reacquire_intercept(
+                        existing,
+                        &mut daemon_conn,
+                        &ui_tx,
+                        &mut last_status,
+                    )
+                    .await;
+                } else {
+                    intercept_owner =
+                        acquire_intercept(&mut daemon_conn, &ui_tx, &mut last_status).await;
+                }
             }
             IoCommand::ReleaseIntercept => {
                 if !no_daemon && intercept_owner.is_active() {
@@ -259,6 +286,7 @@ async fn worker_loop(
                 } else {
                     None
                 };
+                im_known = info.is_some();
                 let _ = ui_tx.unbounded_send(Message::FcitxChanged(info));
             }
             IoCommand::FcitxCycle => {
@@ -270,6 +298,7 @@ async fn worker_loop(
                 } else {
                     None
                 };
+                im_known = info.is_some();
                 let _ = ui_tx.unbounded_send(Message::FcitxChanged(info));
             }
             IoCommand::Shutdown { done } => {
@@ -295,6 +324,75 @@ async fn worker_loop(
     }
 }
 
+async fn verify_or_reacquire_intercept(
+    existing: InterceptOwner,
+    daemon_conn: &mut Option<DaemonProxy<'static>>,
+    ui_tx: &UnboundedSender<Message>,
+    last_status: &mut Option<DaemonStatus>,
+) -> InterceptOwner {
+    match existing {
+        InterceptOwner::None => acquire_intercept(daemon_conn, ui_tx, last_status).await,
+        InterceptOwner::DeckPanel { proxy, bus_owner } => {
+            let conn = proxy.inner().connection().clone();
+            let current_owner = current_deckpanel_owner(&conn).await;
+            if current_owner.as_deref() == Some(bus_owner.as_str()) {
+                // Avoid dropping/re-acquiring (which would emit PropertiesChanged and loop)
+                // when the same DeckPanel instance is already keeping InterceptMode == 2.
+                if read_intercept_mode(&conn).await == Some(2) {
+                    return InterceptOwner::DeckPanel { proxy, bus_owner };
+                }
+                let _ = proxy.set_input_intercept(false).await;
+                if proxy.set_input_intercept(true).await.is_ok() {
+                    return InterceptOwner::DeckPanel { proxy, bus_owner };
+                }
+            }
+            // DeckPanel restarted or call failed: drop stale proxy and re-acquire cleanly.
+            drop(proxy);
+            acquire_intercept(daemon_conn, ui_tx, last_status).await
+        }
+        InterceptOwner::GlassKeyd => {
+            let conn = match daemon_conn
+                .as_ref()
+                .map(|proxy| proxy.inner().connection().clone())
+            {
+                Some(conn) => Ok(conn),
+                None => Connection::system().await,
+            };
+            if let Ok(conn) = conn {
+                let deckpanel_present = current_deckpanel_owner(&conn).await.is_some();
+                if !deckpanel_present && read_intercept_mode(&conn).await == Some(2) {
+                    return InterceptOwner::GlassKeyd;
+                }
+            }
+            if let Some(proxy) = daemon_conn.as_ref() {
+                let _ = proxy.set_input_intercept(false).await;
+            }
+            acquire_intercept(daemon_conn, ui_tx, last_status).await
+        }
+    }
+}
+
+async fn read_intercept_mode(conn: &Connection) -> Option<u32> {
+    let props = zbus::fdo::PropertiesProxy::builder(conn)
+        .destination(gamepad::INPUTPLUMBER_BUS)
+        .path(gamepad::INPUTPLUMBER_COMPOSITE_PATH)
+        .build()
+        .await
+        .ok()?;
+    let iface = zbus::names::InterfaceName::try_from(gamepad::INPUTPLUMBER_COMPOSITE_IFACE).ok()?;
+    let val = props.get(iface, "InterceptMode").await.ok()?;
+    u32::try_from(&val).ok()
+}
+
+async fn current_deckpanel_owner(conn: &Connection) -> Option<String> {
+    let dbus = zbus::fdo::DBusProxy::new(conn).await.ok()?;
+    let name = zbus::names::BusName::try_from(DECKPANEL_BUS).ok()?;
+    dbus.get_name_owner(name)
+        .await
+        .ok()
+        .map(|owner| owner.to_string())
+}
+
 async fn acquire_intercept(
     daemon_conn: &mut Option<DaemonProxy<'static>>,
     ui_tx: &UnboundedSender<Message>,
@@ -312,9 +410,7 @@ async fn acquire_intercept(
         None => Connection::system().await,
     };
     if let Ok(conn) = system_conn
-        && let Ok(dbus) = zbus::fdo::DBusProxy::new(&conn).await
-        && let Ok(name) = zbus::names::BusName::try_from(DECKPANEL_BUS)
-        && dbus.name_has_owner(name).await.unwrap_or(false)
+        && let Some(bus_owner) = current_deckpanel_owner(&conn).await
         && let Ok(proxy) = DeckPanelDaemonProxy::builder(&conn)
             .destination(DECKPANEL_BUS)
             .path(DECKPANEL_OBJECT_PATH)
@@ -322,7 +418,7 @@ async fn acquire_intercept(
             .await
         && proxy.set_input_intercept(true).await.is_ok()
     {
-        return InterceptOwner::DeckPanel(proxy);
+        return InterceptOwner::DeckPanel { proxy, bus_owner };
     }
 
     // 2. Fall back to glasskeyd's own reference-counted InputPlumber intercept.
@@ -352,7 +448,7 @@ async fn release_intercept(
 ) {
     match owner {
         InterceptOwner::None => {}
-        InterceptOwner::DeckPanel(proxy) => {
+        InterceptOwner::DeckPanel { proxy, .. } => {
             let _ = proxy.set_input_intercept(false).await;
             drop(proxy);
         }

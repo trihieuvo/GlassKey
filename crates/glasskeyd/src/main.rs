@@ -99,6 +99,9 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         Box::new(InputPlumberIntercept::new(conn.clone()))
     };
     let service = Arc::new(Service::new(auth, device, intercept));
+    if let Err(err) = service.recover_intercept_on_startup().await {
+        eprintln!("glasskeyd: startup intercept recovery failed: {err}");
+    }
 
     let existing = conn
         .object_server()

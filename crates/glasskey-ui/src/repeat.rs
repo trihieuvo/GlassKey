@@ -68,6 +68,7 @@ pub struct ActiveRepeat {
     pub target: RepeatTarget,
     pub source: RepeatSource,
     pub interval: Duration,
+    pub initial_fire: Instant,
     pub next_fire: Instant,
 }
 
@@ -160,12 +161,14 @@ impl RepeatState {
     ) -> u64 {
         self.next_generation = self.next_generation.wrapping_add(1).max(1);
         let generation = self.next_generation;
+        let first_fire = now + initial_delay;
         self.active = Some(ActiveRepeat {
             generation,
             target,
             source,
             interval,
-            next_fire: now + initial_delay,
+            initial_fire: first_fire,
+            next_fire: first_fire,
         });
         generation
     }
@@ -216,8 +219,16 @@ impl RepeatState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct RepeatSpec {
     generation: u64,
-    first_fire: Instant,
+    initial_fire: Instant,
     interval: Duration,
+}
+
+fn spec_for(active: ActiveRepeat) -> RepeatSpec {
+    RepeatSpec {
+        generation: active.generation,
+        initial_fire: active.initial_fire,
+        interval: active.interval,
+    }
 }
 
 /// Returns an idle subscription when no key is held, or a cancelable timer
@@ -226,11 +237,7 @@ pub fn subscription(active: Option<ActiveRepeat>) -> iced::Subscription<Message>
     let Some(active) = active else {
         return iced::Subscription::none();
     };
-    let spec = RepeatSpec {
-        generation: active.generation,
-        first_fire: active.next_fire,
-        interval: active.interval,
-    };
+    let spec = spec_for(active);
     iced::Subscription::run_with(spec, repeat_stream)
 }
 
@@ -265,7 +272,7 @@ impl Stream for RepeatStream {
 
 fn repeat_stream(spec: &RepeatSpec) -> RepeatStream {
     let generation = spec.generation;
-    let first_fire = spec.first_fire;
+    let first_fire = spec.initial_fire;
     let interval = spec.interval;
     let (tx, rx) = unbounded();
     let cancel_state = Arc::new((Mutex::new(false), Condvar::new()));
@@ -497,5 +504,31 @@ mod tests {
         );
         assert!(state.stop_for_repeat_source(RepeatSource::PadAccept));
         assert!(!state.is_active());
+    }
+
+    #[test]
+    fn repeat_spec_stays_constant_across_poll_ticks() {
+        let mut state = RepeatState::new();
+        let t0 = Instant::now();
+        let gen1 = state.start(Layer::Main, 0, 13, PointerSource::Mouse, t0);
+        let initial_spec = spec_for(state.active().unwrap());
+
+        let t1 = t0 + INITIAL_DELAY;
+        assert!(state.poll(gen1, t1).is_some());
+        assert_eq!(spec_for(state.active().unwrap()), initial_spec);
+        assert_eq!(state.active().unwrap().next_fire, t1 + REPEAT_INTERVAL);
+
+        let t2 = t1 + REPEAT_INTERVAL;
+        assert!(state.poll(gen1, t2).is_some());
+        assert_eq!(spec_for(state.active().unwrap()), initial_spec);
+        assert_eq!(state.active().unwrap().next_fire, t2 + REPEAT_INTERVAL);
+
+        let t3 = t2 + Duration::from_millis(250);
+        assert!(state.poll(gen1, t3).is_some());
+        assert_eq!(spec_for(state.active().unwrap()), initial_spec);
+
+        // A brand-new hold produces a distinct RepeatSpec.
+        let _gen2 = state.start(Layer::Main, 0, 13, PointerSource::Mouse, t3);
+        assert_ne!(spec_for(state.active().unwrap()), initial_spec);
     }
 }

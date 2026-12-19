@@ -259,55 +259,64 @@ const SYM_ROW_0: &[KeyDef] = &[
 ];
 
 const SYM_ROW_1: &[KeyDef] = &[
-    shifted("bang", "!", 11, KEY_1),
-    shifted("at", "@", 11, KEY_2),
-    shifted("hash", "#", 11, KEY_3),
-    shifted("dollar", "$", 11, KEY_4),
-    shifted("percent", "%", 11, KEY_5),
-    shifted("caret", "^", 11, KEY_6),
-    shifted("amp", "&", 11, KEY_7),
-    shifted("star", "*", 11, KEY_8),
-    shifted("lparen", "(", 11, KEY_9),
-    shifted("rparen", ")", 11, KEY_0),
-    shifted("underscore", "_", 11, KEY_MINUS),
-    shifted("plus", "+", 11, KEY_EQUAL),
+    key("sym_tab", "Tab", 12, KEY_TAB),
+    shifted("bang", "!", 10, KEY_1),
+    shifted("at", "@", 10, KEY_2),
+    shifted("hash", "#", 10, KEY_3),
+    shifted("dollar", "$", 10, KEY_4),
+    shifted("percent", "%", 10, KEY_5),
+    shifted("caret", "^", 10, KEY_6),
+    shifted("amp", "&", 10, KEY_7),
+    shifted("star", "*", 10, KEY_8),
+    shifted("lparen", "(", 10, KEY_9),
+    shifted("rparen", ")", 10, KEY_0),
+    shifted("underscore", "_", 10, KEY_MINUS),
+    shifted("plus", "+", 10, KEY_EQUAL),
     key("sym_backspace", "⌫", 18, KEY_BACKSPACE),
 ];
 
 const SYM_ROW_2: &[KeyDef] = &[
-    key("ins", "Ins", 15, KEY_INSERT),
-    shifted("lbrace", "{", 12, KEY_LEFTBRACE),
-    shifted("rbrace", "}", 12, KEY_RIGHTBRACE),
-    shifted("pipe", "|", 12, KEY_BACKSLASH),
-    shifted("colon", ":", 12, KEY_SEMICOLON),
-    shifted("dquote", "\"", 12, KEY_APOSTROPHE),
-    shifted("lt", "<", 12, KEY_COMMA),
-    shifted("gt", ">", 12, KEY_DOT),
-    shifted("question", "?", 12, KEY_SLASH),
-    shifted("tilde", "~", 12, KEY_GRAVE),
-    key("home", "Home", 13, KEY_HOME),
-    key("end", "End", 14, KEY_END),
+    shifted("lbrace", "{", 10, KEY_LEFTBRACE),
+    shifted("rbrace", "}", 10, KEY_RIGHTBRACE),
+    key("sym_lbracket", "[", 10, KEY_LEFTBRACE),
+    key("sym_rbracket", "]", 10, KEY_RIGHTBRACE),
+    shifted("pipe", "|", 10, KEY_BACKSLASH),
+    shifted("colon", ":", 10, KEY_SEMICOLON),
+    shifted("dquote", "\"", 10, KEY_APOSTROPHE),
+    shifted("lt", "<", 10, KEY_COMMA),
+    shifted("gt", ">", 10, KEY_DOT),
+    shifted("question", "?", 10, KEY_SLASH),
+    shifted("tilde", "~", 10, KEY_GRAVE),
+    key("home", "Home", 12, KEY_HOME),
+    key("end", "End", 12, KEY_END),
+    key("sym_enter", "↵", 16, KEY_ENTER),
 ];
 
 const SYM_ROW_3: &[KeyDef] = &[
-    chord("copy", "Copy", 22, CHORD_COPY),
-    chord("paste", "Paste", 22, CHORD_PASTE),
-    chord("cut", "Cut", 20, CHORD_CUT),
-    chord("undo", "Undo", 20, CHORD_UNDO),
-    chord("sel_all", "SelAll", 22, CHORD_SEL_ALL),
-    key("pgup", "PgUp", 15, KEY_PAGEUP),
-    key("pgdn", "PgDn", 15, KEY_PAGEDOWN),
-    key("sym_up", "↑", 14, KEY_UP),
+    chord("copy", "Copy", 14, CHORD_COPY),
+    chord("paste", "Paste", 14, CHORD_PASTE),
+    chord("cut", "Cut", 12, CHORD_CUT),
+    chord("undo", "Undo", 12, CHORD_UNDO),
+    chord("alt_tab", "Alt+Tab", 16, CHORD_ALT_TAB),
+    key("sym_minus", "-", 10, KEY_MINUS),
+    key("sym_equal", "=", 10, KEY_EQUAL),
+    key("sym_comma", ",", 10, KEY_COMMA),
+    key("sym_dot", ".", 10, KEY_DOT),
+    key("sym_slash", "/", 10, KEY_SLASH),
+    key("pgup", "PgUp", 11, KEY_PAGEUP),
+    key("pgdn", "PgDn", 11, KEY_PAGEDOWN),
+    key("sym_up", "↑", 10, KEY_UP),
 ];
 
 const SYM_ROW_4: &[KeyDef] = &[
-    switch_layer("abc", "ABC", 20, Layer::Main),
-    chord("alt_tab", "Alt+Tab", 24, CHORD_ALT_TAB),
-    key("prtsc", "PrtSc", 18, KEY_SYSRQ),
-    key("sym_space", "Space", 46, KEY_SPACE),
-    key("sym_left", "←", 14, KEY_LEFT),
-    key("sym_down", "↓", 14, KEY_DOWN),
-    key("sym_right", "→", 14, KEY_RIGHT),
+    switch_layer("abc", "ABC", 18, Layer::Main),
+    chord("sel_all", "SelAll", 16, CHORD_SEL_ALL),
+    key("ins", "Ins", 13, KEY_INSERT),
+    key("prtsc", "PrtSc", 15, KEY_SYSRQ),
+    key("sym_space", "Space", 52, KEY_SPACE),
+    key("sym_left", "←", 12, KEY_LEFT),
+    key("sym_down", "↓", 12, KEY_DOWN),
+    key("sym_right", "→", 12, KEY_RIGHT),
 ];
 
 const SYM_ROWS: &[&[KeyDef]] = &[SYM_ROW_0, SYM_ROW_1, SYM_ROW_2, SYM_ROW_3, SYM_ROW_4];
@@ -411,5 +420,37 @@ mod tests {
         assert_eq!(center_units(MAIN_ROW_0, 13), Some(140.0));
         assert_eq!(center_units(MAIN_ROW_1, 0), Some(7.5));
         assert_eq!(center_units(MAIN_ROW_0, 99), None);
+    }
+
+    #[test]
+    fn sym_layer_includes_tab_enter_and_url_punctuation() {
+        let ids: HashSet<&str> = rows(Layer::SymFn)
+            .iter()
+            .flat_map(|row| row.iter())
+            .map(|k| k.id)
+            .collect();
+        for required in [
+            "sym_esc",
+            "sym_tab",
+            "sym_enter",
+            "sym_backspace",
+            "sym_minus",
+            "sym_equal",
+            "sym_lbracket",
+            "sym_rbracket",
+            "sym_slash",
+            "sym_dot",
+            "sym_comma",
+            "del",
+            "copy",
+            "paste",
+            "cut",
+            "undo",
+            "alt_tab",
+            "abc",
+            "sym_space",
+        ] {
+            assert!(ids.contains(required), "SymFn missing '{required}'");
+        }
     }
 }

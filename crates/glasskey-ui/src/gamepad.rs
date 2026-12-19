@@ -14,15 +14,14 @@ use std::{
 };
 
 use futures_channel::mpsc::UnboundedSender;
-use futures_util::{
-    StreamExt,
-    future::{Either, select},
-};
+use futures_util::StreamExt;
 use zbus::Connection;
 
 use crate::{io::IoCommand, message::Message};
 
 pub const INPUTPLUMBER_BUS: &str = "org.shadowblip.InputPlumber";
+pub const INPUTPLUMBER_COMPOSITE_PATH: &str = "/org/shadowblip/InputPlumber/CompositeDevice0";
+pub const INPUTPLUMBER_COMPOSITE_IFACE: &str = "org.shadowblip.Input.CompositeDevice";
 pub const DECKPANEL_BUS: &str = "io.github.deckpanel.Daemon1";
 pub const DECKPANEL_OBJECT_PATH: &str = "/io/github/deckpanel/Daemon1";
 
@@ -81,9 +80,9 @@ pub enum PadAction {
     Enter,
     /// LT / `ui_l2` — taps sticky Shift (supports one-shot and double-tap lock).
     Shift,
-    /// LB / `ui_l1` — switches to Main layer (or toggles if already Main).
+    /// LB / `ui_l1` — switches to Main layer.
     LayerPrev,
-    /// RB / `ui_r1` — switches to SymFn layer (or toggles if already SymFn).
+    /// RB / `ui_r1` — switches to SymFn layer.
     LayerNext,
     /// Select/View / `ui_select` — cycles Fcitx5 input method.
     CycleIm,
@@ -429,11 +428,27 @@ async fn run_inputplumber(
     cmd_tx: &UnboundedSender<IoCommand>,
     stop: &Arc<StopSignal>,
 ) -> zbus::Result<()> {
+    enum LoopEvent {
+        Input(PadEvent),
+        InputPlumberLost,
+        ReacquireIntercept,
+    }
+
     let conn = Connection::system().await?;
     let bus = zbus::fdo::DBusProxy::new(&conn).await?;
-    let mut owner_changes = bus
+    let owner_changes = bus
         .receive_name_owner_changed_with_args(&[(0, INPUTPLUMBER_BUS)])
         .await?;
+    let deckpanel_changes = bus
+        .receive_name_owner_changed_with_args(&[(0, DECKPANEL_BUS)])
+        .await?;
+    let props_proxy = zbus::fdo::PropertiesProxy::builder(&conn)
+        .destination(INPUTPLUMBER_BUS)
+        .path(INPUTPLUMBER_COMPOSITE_PATH)
+        .build()
+        .await?;
+    let prop_changes = props_proxy.receive_properties_changed().await?;
+
     let name = zbus::names::BusName::try_from(INPUTPLUMBER_BUS)?;
     if !bus.name_has_owner(name).await? {
         return Ok(());
@@ -441,33 +456,69 @@ async fn run_inputplumber(
 
     // Subscribe to InputEvent FIRST before requesting intercept mode.
     let proxy = InputPlumberDeviceProxy::new(&conn).await?;
-    let mut events = proxy.receive_input_event().await?;
+    let events = proxy.receive_input_event().await?;
 
     let _ = ui_tx.unbounded_send(Message::GamepadConnected(true));
     let _ = cmd_tx.unbounded_send(IoCommand::AcquireIntercept);
 
     let mut tracker = GamepadTracker::new();
+
+    let input_stream = events.filter_map(|signal| {
+        let edge = signal
+            .args()
+            .ok()
+            .and_then(|args| tracker.process_inputplumber(args.event, args.value));
+        std::future::ready(edge.map(LoopEvent::Input))
+    });
+    let ip_owner_stream = owner_changes.filter_map(|change| {
+        let lost = change
+            .args()
+            .is_ok_and(|args| args.new_owner().is_none());
+        std::future::ready(lost.then_some(LoopEvent::InputPlumberLost))
+    });
+    let dp_owner_stream = deckpanel_changes.filter_map(|change| {
+        let restarted = change
+            .args()
+            .is_ok_and(|args| args.new_owner().is_some());
+        std::future::ready(restarted.then_some(LoopEvent::ReacquireIntercept))
+    });
+    let prop_stream = prop_changes.filter_map(|signal| {
+        let dropped = signal.args().is_ok_and(|args| {
+            args.interface_name.as_str() == INPUTPLUMBER_COMPOSITE_IFACE
+                && args
+                    .changed_properties
+                    .get("InterceptMode")
+                    .and_then(|val| u32::try_from(val).ok())
+                    .is_some_and(|mode| mode != 2)
+        });
+        std::future::ready(dropped.then_some(LoopEvent::ReacquireIntercept))
+    });
+
+    let mut merged = futures_util::stream::select(
+        futures_util::stream::select(input_stream, ip_owner_stream),
+        futures_util::stream::select(dp_owner_stream, prop_stream),
+    );
+
     while !stop.is_stopped() {
-        match select(events.next(), owner_changes.next()).await {
-            Either::Left((Some(signal), _)) => {
-                if let Ok(args) = signal.args()
-                    && let Some(edge) = tracker.process_inputplumber(args.event, args.value)
-                    && ui_tx.unbounded_send(pad_message(edge)).is_err()
-                {
+        let Some(event) = merged.next().await else {
+            break;
+        };
+        match event {
+            LoopEvent::Input(edge) => {
+                if ui_tx.unbounded_send(pad_message(edge)).is_err() {
                     break;
                 }
             }
-            Either::Right((Some(change), _)) => {
-                if let Ok(args) = change.args()
-                    && args.new_owner().is_none()
-                {
-                    break;
+            LoopEvent::InputPlumberLost => break,
+            LoopEvent::ReacquireIntercept => {
+                if !stop.is_stopped() {
+                    let _ = cmd_tx.unbounded_send(IoCommand::AcquireIntercept);
                 }
             }
-            _ => break,
         }
     }
 
+    drop(merged);
     for edge in tracker.reset() {
         let _ = ui_tx.unbounded_send(pad_message(edge));
     }

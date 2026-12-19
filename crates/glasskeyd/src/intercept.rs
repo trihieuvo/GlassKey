@@ -2,7 +2,7 @@
 //!
 //! Used by `glasskeyd` only when DeckPanel's daemon is absent on the system bus.
 
-use std::io;
+use std::{fs, io, path::Path};
 
 use zbus::Connection;
 
@@ -10,6 +10,7 @@ use crate::traits::{BoxFuture, InterceptBackend};
 
 pub const INPUTPLUMBER_BUS: &str = "org.shadowblip.InputPlumber";
 pub const INPUTPLUMBER_PATH: &str = "/org/shadowblip/InputPlumber/CompositeDevice0";
+pub const INTERCEPT_MODE_FILE: &str = "/run/glasskeyd/intercept-mode";
 
 pub const INTERCEPT_OFF: u32 = 0;
 pub const INTERCEPT_PASS: u32 = 1;
@@ -22,6 +23,31 @@ pub fn normalize_saved_mode(mode: Option<u32>) -> u32 {
         Some(INTERCEPT_PASS) => INTERCEPT_PASS,
         _ => INTERCEPT_OFF,
     }
+}
+
+/// Persists the saved baseline intercept mode (`0` or `1`) to `path`.
+/// Silently ignores errors when the runtime directory is not writable (e.g. tests/dev).
+pub fn persist_saved_mode(path: &Path, mode: u32) {
+    let normalized = normalize_saved_mode(Some(mode));
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(path, normalized.to_string());
+}
+
+/// Loads a previously persisted baseline intercept mode (`0` or `1`) from `path`.
+pub fn load_saved_mode(path: &Path) -> Option<u32> {
+    let raw = fs::read_to_string(path).ok()?;
+    match raw.trim().parse::<u32>().ok()? {
+        INTERCEPT_OFF => Some(INTERCEPT_OFF),
+        INTERCEPT_PASS => Some(INTERCEPT_PASS),
+        _ => None,
+    }
+}
+
+/// Removes the persisted baseline intercept mode file, ignoring errors silently.
+pub fn clear_saved_mode(path: &Path) {
+    let _ = fs::remove_file(path);
 }
 
 /// No-op intercept backend used in `--session-bus` test mode.
@@ -121,5 +147,25 @@ mod tests {
         assert_eq!(normalize_saved_mode(Some(2)), INTERCEPT_OFF);
         assert_eq!(normalize_saved_mode(Some(99)), INTERCEPT_OFF);
         assert_eq!(normalize_saved_mode(None), INTERCEPT_OFF);
+    }
+
+    #[test]
+    fn persists_loads_and_clears_saved_mode_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "glasskeyd-intercept-test-{}",
+            std::process::id()
+        ));
+        let path = dir.join("intercept-mode");
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(load_saved_mode(&path), None);
+        persist_saved_mode(&path, INTERCEPT_PASS);
+        assert_eq!(load_saved_mode(&path), Some(INTERCEPT_PASS));
+        persist_saved_mode(&path, INTERCEPT_ALL);
+        assert_eq!(load_saved_mode(&path), Some(INTERCEPT_OFF));
+        clear_saved_mode(&path);
+        assert_eq!(load_saved_mode(&path), None);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -3,7 +3,7 @@
 
 use iced::{
     Color, Element, Length, Point, Rectangle, Renderer, Size, Theme, border, mouse,
-    widget::canvas::{self, Frame, Geometry, LineCap, Path, Stroke, gradient::Linear},
+    widget::canvas::{self, Frame, Geometry, LineCap, LineJoin, Path, Stroke, gradient::Linear},
 };
 
 use crate::{message::Message, theme};
@@ -137,6 +137,59 @@ impl canvas::Program<Message> for CloseIconProgram {
     }
 }
 
+/// Crisp vector Backspace icon (left-pointing pentagon outline with centered `×`).
+pub fn backspace_icon<'a>(size: f32, color: Color) -> Element<'a, Message> {
+    canvas::Canvas::new(BackspaceIconProgram { color })
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .into()
+}
+
+struct BackspaceIconProgram {
+    color: Color,
+}
+
+impl canvas::Program<Message> for BackspaceIconProgram {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry<Renderer>> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let s = bounds.width.min(bounds.height) / 24.0;
+        let stroke = Stroke::default()
+            .with_color(self.color)
+            .with_width((1.9 * s).max(1.3))
+            .with_line_cap(LineCap::Round)
+            .with_line_join(LineJoin::Round);
+
+        let outline = Path::new(|b| {
+            b.move_to(Point::new(21.0 * s, 6.0 * s));
+            b.line_to(Point::new(8.5 * s, 6.0 * s));
+            b.line_to(Point::new(2.5 * s, 12.0 * s));
+            b.line_to(Point::new(8.5 * s, 18.0 * s));
+            b.line_to(Point::new(21.0 * s, 18.0 * s));
+            b.close();
+        });
+        frame.stroke(&outline, stroke);
+
+        frame.stroke(
+            &Path::line(Point::new(11.5 * s, 9.5 * s), Point::new(16.5 * s, 14.5 * s)),
+            stroke,
+        );
+        frame.stroke(
+            &Path::line(Point::new(16.5 * s, 9.5 * s), Point::new(11.5 * s, 14.5 * s)),
+            stroke,
+        );
+        vec![frame.into_geometry()]
+    }
+}
+
 /// Crisp minimal globe icon for the Fcitx5 IM switcher pill.
 pub fn globe_icon<'a>(size: f32, color: Color) -> Element<'a, Message> {
     canvas::Canvas::new(GlobeIconProgram { color })
@@ -191,8 +244,8 @@ impl canvas::Program<Message> for GlobeIconProgram {
 /// Subtle indicator dot distinguishing `Locked` (solid) from `OneShot` (hollow ring).
 pub fn modifier_dot<'a>(solid: bool, color: Color) -> Element<'a, Message> {
     canvas::Canvas::new(ModifierDotProgram { solid, color })
-        .width(Length::Fixed(8.0))
-        .height(Length::Fixed(8.0))
+        .width(Length::Fixed(10.0))
+        .height(Length::Fixed(10.0))
         .into()
 }
 

@@ -31,7 +31,7 @@ pub const SHADOW_PAD_LEFT: f32 = SCREEN_MARGIN;
 pub const LAYER_MARGIN: i32 = SCREEN_MARGIN as i32;
 
 /// Visual height of the floating keyboard dock (excluding shadow apron).
-pub const DOCK_HEIGHT: f32 = 292.0;
+pub const DOCK_HEIGHT: f32 = 356.0;
 /// Default floating preview window width (matches 1280×720 minus 14px left/right margins).
 pub const FLOATING_WIDTH: f32 = 1280.0 - SCREEN_MARGIN * 2.0;
 /// Layer surface height on `wgpu` including top/bottom shadow apron.
@@ -44,7 +44,7 @@ pub const DOCK_PAD: Padding = Padding {
     bottom: 10.0,
     left: 12.0,
 };
-pub const TOP_BAR_HEIGHT: f32 = 36.0;
+pub const TOP_BAR_HEIGHT: f32 = 42.0;
 pub const KEY_GAP: f32 = 5.0;
 pub const ROW_GAP: f32 = 5.0;
 pub const SECTION_GAP: f32 = 8.0;
@@ -150,18 +150,18 @@ pub const RIM_CRYSTAL: Color = rgba(255, 255, 255, 0.96);
 pub const TEXT_PRIMARY: Color = rgba(252, 252, 252, 0.98);
 pub const TEXT_SECONDARY: Color = rgba(222, 222, 222, 0.90);
 pub const TEXT_MUTED: Color = rgba(188, 188, 188, 0.72);
-pub const TEXT_HINT: Color = rgba(208, 208, 208, 0.56);
+pub const TEXT_HINT: Color = rgba(208, 208, 208, 0.78);
 pub const TEXT_DIM_PRIMARY: Color = rgba(214, 214, 214, 0.78);
 pub const TEXT_DIM_SECONDARY: Color = rgba(196, 196, 196, 0.70);
 
-// Restrained status tones (offline banner only)
-pub const WARN_TEXT: Color = rgba(251, 191, 74, 1.0);
-pub const WARN_BG: Color = rgba(251, 191, 74, 0.14);
-pub const WARN_BORDER: Color = rgba(251, 191, 74, 0.38);
+// Pure achromatic status & close-hover tokens (high-contrast frosted neutral glass)
+pub const WARN_TEXT: Color = rgba(248, 248, 248, 0.96);
+pub const WARN_BG: Color = rgba(255, 255, 255, 0.14);
+pub const WARN_BORDER: Color = rgba(255, 255, 255, 0.42);
 
-pub const DANGER_TEXT: Color = rgba(255, 114, 128, 1.0);
-pub const DANGER_SOFT_HOVER: Color = rgba(255, 107, 122, 0.24);
-pub const DANGER_BORDER: Color = rgba(255, 114, 128, 0.40);
+pub const DANGER_TEXT: Color = rgba(255, 255, 255, 1.0);
+pub const DANGER_SOFT_HOVER: Color = rgba(255, 255, 255, 0.24);
+pub const DANGER_BORDER: Color = rgba(255, 255, 255, 0.52);
 
 // GPU-only dock shadow (`iced_tiny_skia` 0.14.1 ignores clip_mask on quad shadows).
 pub const DOCK_SHADOW_GPU: Shadow = Shadow {
@@ -568,7 +568,7 @@ pub fn utility_pill_style(danger_hover: bool) -> impl Fn(&Theme, button::Status)
         let (bg, border_color, text_color) = if danger_hover && (hovered || pressed) {
             (
                 if pressed {
-                    rgba(255, 107, 122, 0.16)
+                    rgba(255, 255, 255, 0.16)
                 } else {
                     DANGER_SOFT_HOVER
                 },
@@ -672,8 +672,15 @@ mod tests {
             ("KEY_SPECIAL_BG", KEY_SPECIAL_BG),
             ("TEXT_PRIMARY", TEXT_PRIMARY),
             ("TEXT_SECONDARY", TEXT_SECONDARY),
+            ("TEXT_HINT", TEXT_HINT),
             ("TEXT_DIM_PRIMARY", TEXT_DIM_PRIMARY),
             ("TEXT_DIM_SECONDARY", TEXT_DIM_SECONDARY),
+            ("WARN_TEXT", WARN_TEXT),
+            ("WARN_BG", WARN_BG),
+            ("WARN_BORDER", WARN_BORDER),
+            ("DANGER_TEXT", DANGER_TEXT),
+            ("DANGER_SOFT_HOVER", DANGER_SOFT_HOVER),
+            ("DANGER_BORDER", DANGER_BORDER),
             ("KEY_FOCUS_TOP", KEY_FOCUS_TOP),
             ("KEY_FOCUS_BOT", KEY_FOCUS_BOT),
             ("RIM_KEY_FOCUS", RIM_KEY_FOCUS),
@@ -683,9 +690,10 @@ mod tests {
             ("PAD_BADGE_TEXT", PAD_BADGE_TEXT),
         ] {
             assert!(
-                (c.b - c.r) <= 0.015,
-                "{name} has blue color bias: r={} b={}",
+                (c.b - c.r).abs() <= 0.015 && (c.g - c.r).abs() <= 0.015,
+                "{name} is not achromatic: r={} g={} b={}",
                 c.r,
+                c.g,
                 c.b
             );
         }
