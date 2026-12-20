@@ -70,9 +70,9 @@ pub enum PadAction {
     Nav(Direction),
     /// A / `ui_accept` — activates focused key (with repeat for repeatable keys).
     Accept,
-    /// X / `ui_action` — emits `KEY_BACKSPACE` directly (with repeat).
+    /// Physical X (InputPlumber `North` / `ui_context`) — emits `KEY_BACKSPACE` directly (with repeat).
     Backspace,
-    /// Y / `ui_context` — emits `KEY_SPACE` directly (with repeat).
+    /// Physical Y (InputPlumber `West` / `ui_action`) — emits `KEY_SPACE` directly (with repeat).
     Space,
     /// B / `ui_back` — closes GlassKey (edge-triggered).
     Close,
@@ -129,8 +129,10 @@ pub fn map_inputplumber_action(event: &str) -> Option<PadAction> {
         "ui_left" => Some(PadAction::Nav(Direction::Left)),
         "ui_right" => Some(PadAction::Nav(Direction::Right)),
         "ui_accept" => Some(PadAction::Accept),
-        "ui_action" => Some(PadAction::Backspace),
-        "ui_context" => Some(PadAction::Space),
+        // InputPlumber's native DBus target maps physical North (ROG Ally X)
+        // to `ui_context` and physical West (ROG Ally Y) to `ui_action`.
+        "ui_context" => Some(PadAction::Backspace),
+        "ui_action" => Some(PadAction::Space),
         "ui_back" => Some(PadAction::Close),
         "ui_r2" | "ui_option" => Some(PadAction::Enter),
         "ui_l2" => Some(PadAction::Shift),
@@ -578,8 +580,8 @@ mod tests {
             ("ui_left", PadAction::Nav(Direction::Left)),
             ("ui_right", PadAction::Nav(Direction::Right)),
             ("ui_accept", PadAction::Accept),
-            ("ui_action", PadAction::Backspace),
-            ("ui_context", PadAction::Space),
+            ("ui_action", PadAction::Space),
+            ("ui_context", PadAction::Backspace),
             ("ui_back", PadAction::Close),
             ("ui_r2", PadAction::Enter),
             ("ui_option", PadAction::Enter),

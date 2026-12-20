@@ -146,8 +146,8 @@ glasskey-ui [--toggle|--show|--hide] [--backend auto|layer-shell|floating] [--ou
 |---|---|---|
 | **D-Pad / Left Stick** | Navigate 2D key grid (smooth horizontal & vertical wrap, center-X preservation) | Yes (`320 ms` / `95 ms`) |
 | **`A`** *(South)* | Type / activate focused key | Yes *(on repeatable keys)* |
-| **`X`** *(West)* | Direct **Backspace (`⌫`)** | Yes (`380 ms` / `55 ms`) |
-| **`Y`** *(North)* | Direct **Space (`␣`)** | Yes (`380 ms` / `55 ms`) |
+| **`X`** | Direct **Backspace (`⌫`)** | Yes (`380 ms` / `55 ms`) |
+| **`Y`** | Direct **Space (`␣`)** | Yes (`380 ms` / `55 ms`) |
 | **`RT` / `Start`** | Direct **Enter (`↵`)** | No |
 | **`LT`** | Toggle **Shift** *(1 tap = one-shot, double-tap = lock)* | No |
 | **`LB` / `RB`** | Switch layer **`ABC` ↔ `SYM & Fn`** | No |

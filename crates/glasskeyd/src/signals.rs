@@ -108,10 +108,12 @@ async fn watch_name_owner_changed_once(service: &Service, conn: &Connection) -> 
                     "glasskeyd: releasing keys for disconnected client {name} failed: {err}"
                 );
             }
-            if let Err(err) = service.release_intercept_for_sender(&name).await {
-                eprintln!(
+            match service.release_intercept_owner(&name).await {
+                Ok(true) => {}
+                Ok(false) => {}
+                Err(err) => eprintln!(
                     "glasskeyd: restoring intercept mode for disconnected client {name} failed: {err}"
-                );
+                ),
             }
         }
     }

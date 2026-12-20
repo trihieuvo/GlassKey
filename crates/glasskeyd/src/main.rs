@@ -99,9 +99,6 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         Box::new(InputPlumberIntercept::new(conn.clone()))
     };
     let service = Arc::new(Service::new(auth, device, intercept));
-    if let Err(err) = service.recover_intercept_on_startup().await {
-        eprintln!("glasskeyd: startup intercept recovery failed: {err}");
-    }
 
     let existing = conn
         .object_server()
@@ -116,6 +113,10 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         return Err(format!("object already registered at {OBJECT_PATH}").into());
     }
     conn.request_name(BUS_NAME).await?;
+
+    if let Err(err) = service.recover_intercept_on_startup().await {
+        eprintln!("glasskeyd: startup intercept recovery failed: {err}");
+    }
 
     let tasks: Vec<Pin<Box<dyn Future<Output = ()> + Send>>> = vec![
         Box::pin(signals::watch_name_owner_changed(

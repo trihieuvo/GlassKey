@@ -100,14 +100,21 @@ fn update(ui: &mut GlassKeyUi, message: Message) -> Task<Message> {
     match message {
         Message::KeyPressed(r, c) => {
             ui.gamepad_focus_visible = false;
-            ui.repeat.stop();
             emit_key(ui, r, c, Instant::now());
             Task::none()
         }
         Message::RepeatKeyDown(r, c, source) => {
             ui.gamepad_focus_visible = false;
             let now = Instant::now();
-            ui.repeat.start(ui.osk.layer(), r, c, source, now);
+            let repeat_source = RepeatSource::Pointer(source);
+            // Never let a second finger steal an active hold from another source.
+            if ui
+                .repeat
+                .active()
+                .is_none_or(|active| active.source == repeat_source)
+            {
+                ui.repeat.start(ui.osk.layer(), r, c, source, now);
+            }
             emit_key(ui, r, c, now);
             Task::none()
         }

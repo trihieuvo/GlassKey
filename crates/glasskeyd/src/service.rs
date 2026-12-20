@@ -166,15 +166,20 @@ impl Service {
         }
     }
 
-    /// Restores InputPlumber `InterceptMode` at startup if a previous crash left it stuck in `2`.
+    /// Restores InputPlumber `InterceptMode` at startup if a previous crash left
+    /// it stuck in `2`. Only runs when a persisted baseline proves glasskeyd
+    /// previously owned the intercept, so a live DeckPanel/OpenGamepadUI
+    /// interception is never clobbered.
     pub async fn recover_intercept_on_startup(&self) -> io::Result<()> {
         let _guard = self.intercept_lock.lock().await;
+        let Some(baseline) = self
+            .intercept_mode_file
+            .as_deref()
+            .and_then(load_saved_mode)
+        else {
+            return Ok(());
+        };
         if self.intercept.read_mode().await == Some(INTERCEPT_ALL) {
-            let baseline = self
-                .intercept_mode_file
-                .as_deref()
-                .and_then(load_saved_mode)
-                .unwrap_or(INTERCEPT_PASS);
             self.intercept.set_mode(baseline).await?;
             if let Some(path) = self.intercept_mode_file.as_deref() {
                 clear_saved_mode(path);
@@ -292,6 +297,42 @@ impl Service {
             self.release_intercept_for_sender(sender).await?;
             Ok(())
         }
+    }
+
+    /// Releases only an intercept hold actually owned by `sender`. Used by the
+    /// `NameOwnerChanged` watcher so disconnected unrelated bus clients can
+    /// never reset a live intercept held through DeckPanel or another daemon.
+    pub async fn release_intercept_owner(&self, sender: &str) -> io::Result<bool> {
+        let _guard = self.intercept_lock.lock().await;
+        let restore_mode = {
+            let mut state = self
+                .intercept_state
+                .lock()
+                .map_err(|_| io::Error::other("intercept-state lock poisoned"))?;
+            let removed = state.owners.remove(sender);
+            if removed && state.owners.is_empty() {
+                state.saved_mode.take()
+            } else {
+                None
+            }
+        };
+        let Some(mode) = restore_mode else {
+            return Ok(false);
+        };
+        if let Err(err) = self.intercept.set_mode(mode).await {
+            let mut state = self
+                .intercept_state
+                .lock()
+                .map_err(|_| io::Error::other("intercept-state lock poisoned"))?;
+            if state.owners.is_empty() {
+                state.saved_mode = Some(mode);
+            }
+            return Err(err);
+        }
+        if let Some(path) = self.intercept_mode_file.as_deref() {
+            clear_saved_mode(path);
+        }
+        Ok(true)
     }
 
     /// Releases an intercept hold owned by `sender` and restores the saved mode
@@ -755,11 +796,26 @@ mod tests {
         assert_eq!(intercept.writes(), vec![0]);
         assert_eq!(load_saved_mode(&mode_file), None);
 
-        // Without persisted file, orphaned live mode 2 falls back to 1 (INTERCEPT_PASS).
+        // Without a persisted baseline, startup recovery must not clobber a live
+        // interception owned by another daemon (e.g. DeckPanel).
+        let (service_no_file, _rec_no_file, intercept_no_file) =
+            make_service_with_intercept_file(true, Some(INTERCEPT_ALL), Some(mode_file.clone()));
+        zbus::block_on(service_no_file.recover_intercept_on_startup()).unwrap();
+        assert!(intercept_no_file.writes().is_empty());
+
+        // Explicit orphaned release still falls back to 1 (INTERCEPT_PASS).
         let (service2, _rec2, intercept2) =
             make_service_with_intercept_file(true, Some(INTERCEPT_ALL), Some(mode_file.clone()));
         zbus::block_on(service2.release_intercept_for_sender(":1.unknown")).unwrap();
         assert_eq!(intercept2.writes(), vec![INTERCEPT_PASS]);
+
+        // Owner-only disconnect release ignores unrelated clients when
+        // glasskeyd has no owners (intercept is held via DeckPanel).
+        let (service3, _rec3, intercept3) =
+            make_service_with_intercept_file(true, Some(INTERCEPT_ALL), Some(mode_file.clone()));
+        let released = zbus::block_on(service3.release_intercept_owner(":1.unrelated")).unwrap();
+        assert!(!released);
+        assert!(intercept3.writes().is_empty());
 
         let _ = std::fs::remove_dir_all(mode_file.parent().unwrap());
     }

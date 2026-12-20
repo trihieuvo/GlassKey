@@ -15,12 +15,14 @@ pub const INTERCEPT_MODE_FILE: &str = "/run/glasskeyd/intercept-mode";
 pub const INTERCEPT_OFF: u32 = 0;
 pub const INTERCEPT_PASS: u32 = 1;
 pub const INTERCEPT_ALL: u32 = 2;
+pub const INTERCEPT_GAMEPAD_ONLY: u32 = 3;
 
-/// Normalizes a read `InterceptMode` value to `0` (`NONE`) or `1` (`PASS`),
+/// Normalizes a read `InterceptMode` value to a valid resting mode (`0..=3`,
+/// excluding `2` which glasskeyd only uses while holding the intercept),
 /// defaulting to `0` if absent/unreadable or unexpected.
 pub fn normalize_saved_mode(mode: Option<u32>) -> u32 {
     match mode {
-        Some(INTERCEPT_PASS) => INTERCEPT_PASS,
+        Some(m) if matches!(m, INTERCEPT_OFF | INTERCEPT_PASS | INTERCEPT_GAMEPAD_ONLY) => m,
         _ => INTERCEPT_OFF,
     }
 }
@@ -39,8 +41,7 @@ pub fn persist_saved_mode(path: &Path, mode: u32) {
 pub fn load_saved_mode(path: &Path) -> Option<u32> {
     let raw = fs::read_to_string(path).ok()?;
     match raw.trim().parse::<u32>().ok()? {
-        INTERCEPT_OFF => Some(INTERCEPT_OFF),
-        INTERCEPT_PASS => Some(INTERCEPT_PASS),
+        m @ (INTERCEPT_OFF | INTERCEPT_PASS | INTERCEPT_GAMEPAD_ONLY) => Some(m),
         _ => None,
     }
 }
@@ -141,10 +142,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normalize_saved_mode_keeps_0_or_1_and_defaults_to_0() {
+    fn normalize_saved_mode_keeps_valid_resting_modes_and_defaults_to_0() {
         assert_eq!(normalize_saved_mode(Some(0)), INTERCEPT_OFF);
         assert_eq!(normalize_saved_mode(Some(1)), INTERCEPT_PASS);
         assert_eq!(normalize_saved_mode(Some(2)), INTERCEPT_OFF);
+        assert_eq!(normalize_saved_mode(Some(3)), INTERCEPT_GAMEPAD_ONLY);
         assert_eq!(normalize_saved_mode(Some(99)), INTERCEPT_OFF);
         assert_eq!(normalize_saved_mode(None), INTERCEPT_OFF);
     }

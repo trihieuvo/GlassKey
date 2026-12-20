@@ -224,7 +224,6 @@ async fn worker_loop(
                             }
                             Err(err) => {
                                 emit_status(&ui_tx, &mut last_status, DaemonStatus::Offline(err));
-                                continue;
                             }
                         }
                     }
