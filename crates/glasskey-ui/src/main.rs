@@ -1,3 +1,4 @@
+mod atspi;
 mod cli;
 mod fcitx;
 mod gamepad;
@@ -5,6 +6,8 @@ mod icons;
 mod io;
 mod layer_host;
 mod message;
+mod preview;
+mod preview_bridge;
 mod repeat;
 mod single;
 mod theme;

@@ -4,6 +4,22 @@ use glasskey_core::Layer;
 
 use crate::{gamepad::PadAction, repeat::PointerSource};
 
+/// Event streamed from the thin Fcitx5 bridge addon (exact IME preedit/commit).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BridgeEvent {
+    Preedit(String),
+    Commit(String),
+    Reset,
+}
+
+/// Focused editable text snapshot read best-effort through AT-SPI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AtspiSnapshot {
+    pub text: String,
+    pub caret: usize,
+    pub password: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RenderCaps {
     pub is_gpu: bool,
@@ -41,4 +57,6 @@ pub enum Message {
     GamepadConnected(bool),
     PadDown(PadAction),
     PadUp(PadAction),
+    PreviewBridge(BridgeEvent),
+    AtspiPreview(Option<AtspiSnapshot>),
 }

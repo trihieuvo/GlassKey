@@ -813,6 +813,8 @@ dependencies = [
  "iced_renderer",
  "iced_runtime",
  "layershellev",
+ "libc",
+ "serde",
  "wayland-client",
  "wayland-protocols",
  "zbus",

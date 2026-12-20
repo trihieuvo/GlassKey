@@ -31,7 +31,10 @@ pub const SHADOW_PAD_LEFT: f32 = SCREEN_MARGIN;
 pub const LAYER_MARGIN: i32 = SCREEN_MARGIN as i32;
 
 /// Visual height of the floating keyboard dock (excluding shadow apron).
-pub const DOCK_HEIGHT: f32 = 356.0;
+/// Includes the 40 px live preview bar above the toolbar.
+pub const DOCK_HEIGHT: f32 = 396.0;
+/// Live text preview bar height above the utility toolbar.
+pub const PREVIEW_BAR_HEIGHT: f32 = 40.0;
 /// Default floating preview window width (matches 1280×720 minus 14px left/right margins).
 pub const FLOATING_WIDTH: f32 = 1280.0 - SCREEN_MARGIN * 2.0;
 /// Layer surface height on `wgpu` including top/bottom shadow apron.
@@ -293,6 +296,19 @@ pub fn dock_inner_style(blur_active: bool) -> impl Fn(&Theme) -> container::Styl
             color: Color::TRANSPARENT,
             width: 0.0,
             radius: RADIUS_DOCK.into(),
+        },
+        text_color: Some(TEXT_PRIMARY),
+        ..container::Style::default()
+    }
+}
+
+pub fn preview_bar_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(rgba(255, 255, 255, 0.065))),
+        border: Border {
+            color: rgba(255, 255, 255, 0.14),
+            width: 1.0,
+            radius: RADIUS_PILL.into(),
         },
         text_color: Some(TEXT_PRIMARY),
         ..container::Style::default()

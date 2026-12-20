@@ -1,5 +1,6 @@
 //! Pure Rust core types, evdev keymap, responsive layouts, and state machine for GlassKey.
 
+pub mod ime;
 pub mod keymap;
 pub mod layout;
 pub mod state;

@@ -100,6 +100,18 @@ pub fn next_im_name(current: &str, group_ims: &[(String, String)]) -> Option<Str
     }
 }
 
+/// Returns `true` when the raw Fcitx5 input method name composes Vietnamese.
+pub fn is_vietnamese_im(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.contains("lotus")
+        || lower.contains("unikey")
+        || lower.contains("bamboo")
+        || lower.contains("telex")
+        || lower.contains("vni")
+        || lower == "keyboard-vn"
+        || lower.starts_with("keyboard-vn-")
+}
+
 /// Queries the active Fcitx5 IM via the session bus. Returns `None` if Fcitx5 is absent.
 pub async fn fetch_current_im(conn: &Connection) -> Option<ImInfo> {
     let proxy = FcitxControllerProxy::new(conn).await.ok()?;
@@ -159,6 +171,16 @@ pub async fn cycle_input_method(conn: &Connection) -> Option<ImInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_vietnamese_input_methods() {
+        assert!(is_vietnamese_im("lotus"));
+        assert!(is_vietnamese_im("unikey"));
+        assert!(is_vietnamese_im("ibus-bamboo"));
+        assert!(is_vietnamese_im("keyboard-vn"));
+        assert!(!is_vietnamese_im("keyboard-us"));
+        assert!(!is_vietnamese_im("pinyin"));
+    }
 
     #[test]
     fn formats_known_input_methods() {

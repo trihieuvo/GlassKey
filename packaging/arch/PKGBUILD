@@ -6,13 +6,13 @@
 
 pkgname=glasskey
 pkgver=0.1.0
-pkgrel=4
+pkgrel=6
 pkgdesc="Pure Rust Optical Liquid Glass virtual keyboard for Linux"
 arch=('x86_64')
 url="https://github.com/trihieuvo/GlassKey"
 license=('MIT')
 depends=('glibc' 'gcc-libs' 'wayland' 'libxkbcommon' 'polkit' 'dbus')
-makedepends=('cargo')
+makedepends=('cargo' 'gcc' 'fcitx5' 'pkgconf')
 optdepends=(
   'vulkan-icd-loader: GPU rendering via wgpu for true transparency and blur (falls back to tiny-skia)'
   'mesa: OpenGL/EGL fallback backend for wgpu'
@@ -28,6 +28,11 @@ build() {
   cd "$_repo_dir"
   # Build from the local checkout; --locked never updates Cargo.lock.
   CARGO_TARGET_DIR="$_repo_dir/target" cargo build --release --locked
+  # Thin C++ ABI shim that streams Fcitx5 preedit/commit events to GlassKey.
+  g++ -std=c++20 -O2 -fPIC -shared \
+    packaging/fcitx5/glasskey-bridge.cpp \
+    -o target/release/libglasskey_bridge.so \
+    $(pkg-config --cflags --libs Fcitx5Core)
 }
 
 package() {
@@ -50,6 +55,11 @@ package() {
 
   install -Dm644 packaging/glasskey.desktop \
     "$pkgdir/usr/share/applications/glasskey.desktop"
+
+  install -Dm755 target/release/libglasskey_bridge.so \
+    "$pkgdir/usr/lib/fcitx5/libglasskey_bridge.so"
+  install -Dm644 packaging/fcitx5/glasskey-bridge.conf \
+    "$pkgdir/usr/share/fcitx5/addon/glasskey-bridge.conf"
 
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

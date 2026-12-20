@@ -15,9 +15,10 @@ use glasskey_ipc::DaemonProxy;
 use zbus::Connection;
 
 use crate::{
-    fcitx,
+    atspi, fcitx,
     gamepad::{self, DECKPANEL_BUS, DECKPANEL_OBJECT_PATH, DeckPanelDaemonProxy, StopSignal},
     message::{DaemonStatus, Message},
+    preview_bridge,
     single::UiControl,
 };
 
@@ -131,6 +132,8 @@ pub fn init(no_daemon: bool, control: Arc<UiControl>) -> IoHandle {
             });
 
         gamepad::spawn_listener(ui_tx.clone(), cmd_tx, pad_stop.clone());
+        preview_bridge::spawn(ui_tx.clone(), pad_stop.clone());
+        atspi::spawn(ui_tx.clone(), pad_stop.clone());
 
         SharedState {
             no_daemon,

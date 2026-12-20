@@ -9,16 +9,18 @@ use glasskey_core::{
 };
 use iced::{
     Alignment, Color, Element, Font, Length, Padding, Task, Theme, font,
-    widget::{button, column, container, row, stack, text},
+    widget::{button, column, container, rich_text, row, span, stack, text},
 };
 
 use crate::{
     cli::OutputTarget,
+    fcitx,
     gamepad::PadAction,
     icons,
     io::{self, IoHandle},
     layer_host,
     message::{DaemonStatus, ImInfo, Message, RenderCaps},
+    preview::{PreviewLine, PreviewState},
     repeat::{self, PointerSource, RepeatSource, RepeatState, RepeatTarget},
     theme::{self, KeyStyleKind, KeyVisual},
 };
@@ -45,6 +47,7 @@ pub struct GlassKeyUi {
     io: Option<IoHandle>,
     layer_shell_mode: bool,
     gamepad_focus_visible: bool,
+    preview: PreviewState,
 }
 
 impl GlassKeyUi {
@@ -66,6 +69,7 @@ impl GlassKeyUi {
             io: io::handle(),
             layer_shell_mode,
             gamepad_focus_visible: false,
+            preview: PreviewState::new(),
         }
     }
 
@@ -80,6 +84,7 @@ impl GlassKeyUi {
 
 fn emit_key(ui: &mut GlassKeyUi, row: usize, col: usize, now: Instant) {
     let events = ui.osk.press_key(row, col, now);
+    ui.preview.observe_events(&events);
     if !events.is_empty()
         && let Some(io) = ui.io.as_ref()
     {
@@ -89,6 +94,7 @@ fn emit_key(ui: &mut GlassKeyUi, row: usize, col: usize, now: Instant) {
 
 fn emit_direct_key(ui: &mut GlassKeyUi, code: u16) {
     let events = ui.osk.press_direct_key(code);
+    ui.preview.observe_events(&events);
     if !events.is_empty()
         && let Some(io) = ui.io.as_ref()
     {
@@ -264,7 +270,18 @@ fn update(ui: &mut GlassKeyUi, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::FcitxChanged(info) => {
+            if let Some(im) = info.as_ref() {
+                ui.preview.set_vietnamese(fcitx::is_vietnamese_im(&im.raw_name));
+            }
             ui.im = info;
+            Task::none()
+        }
+        Message::PreviewBridge(event) => {
+            ui.preview.observe_bridge(event, Instant::now());
+            Task::none()
+        }
+        Message::AtspiPreview(snapshot) => {
+            ui.preview.observe_atspi(snapshot);
             Task::none()
         }
     }
@@ -316,10 +333,11 @@ fn view(ui: &GlassKeyUi) -> Element<'_, Message> {
     let is_gpu = ui.layer_shell_mode && ui.render_caps.is_gpu;
     let blur_active = is_gpu && ui.render_caps.blur_available;
 
+    let preview_bar = preview_bar(ui);
     let top_bar = utility_bar(ui);
     let key_grid = key_grid(ui);
 
-    let inner_content = column![top_bar, key_grid]
+    let inner_content = column![preview_bar, top_bar, key_grid]
         .spacing(theme::SECTION_GAP)
         .width(Length::Fill)
         .height(Length::Fill);
@@ -363,6 +381,74 @@ fn view(ui: &GlassKeyUi) -> Element<'_, Message> {
             text_color: Some(theme::TEXT_PRIMARY),
             ..container::Style::default()
         })
+        .into()
+}
+
+fn preview_bar(ui: &GlassKeyUi) -> Element<'_, Message> {
+    let line = ui.preview.line(Instant::now());
+    let content: Element<'_, Message> = if line.is_placeholder() {
+        text("Gõ để xem trước…")
+            .size(15.0)
+            .font(FONT_MEDIUM)
+            .color(theme::TEXT_MUTED)
+            .into()
+    } else {
+        preview_rich_line(line)
+    };
+
+    container(content)
+        .width(Length::Fill)
+        .height(Length::Fixed(theme::PREVIEW_BAR_HEIGHT))
+        .padding([0.0, 14.0])
+        .align_x(Alignment::Start)
+        .align_y(Alignment::Center)
+        .clip(true)
+        .style(theme::preview_bar_style)
+        .into()
+}
+
+fn preview_rich_line<'a>(line: PreviewLine) -> Element<'a, Message> {
+    let mut spans: Vec<iced::widget::text::Span<'static, (), Font>> = Vec::with_capacity(5);
+    if !line.before.is_empty() {
+        spans.push(
+            span(line.before)
+                .size(15.0)
+                .font(FONT_MEDIUM)
+                .color(theme::TEXT_PRIMARY),
+        );
+    }
+    if !line.preedit.is_empty() {
+        spans.push(
+            span(line.preedit)
+                .size(15.0)
+                .font(FONT_SEMIBOLD)
+                .color(theme::CRYSTAL_HOVER)
+                .underline(true),
+        );
+    }
+    spans.push(
+        span("▏")
+            .size(15.0)
+            .font(FONT_MEDIUM)
+            .color(theme::TEXT_PRIMARY),
+    );
+    if !line.after.is_empty() {
+        spans.push(
+            span(line.after)
+                .size(15.0)
+                .font(FONT_MEDIUM)
+                .color(theme::TEXT_SECONDARY),
+        );
+    }
+    let content = rich_text(spans)
+        .size(15.0)
+        .on_link_click(|_: ()| Message::CancelRepeat);
+    container(content)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Start)
+        .align_y(Alignment::Center)
+        .clip(true)
         .into()
 }
 

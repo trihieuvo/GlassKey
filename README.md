@@ -34,6 +34,13 @@ GlassKey is an on-demand on-screen keyboard designed for handheld PCs (such as t
   - **Press-and-hold auto-repeat** (`380 ms` initial delay, `55 ms` repeat interval, multi-touch safe) on `Backspace`, `Delete`, `Space`, arrows, and gamepad `X`/`Y`/`A`.
   - **Sticky modifiers** (`Shift`, `Ctrl`, `Alt`, `Super`): single tap for one-shot modifier, double-tap within `450 ms` to lock, slow second tap to cancel.
   - **Smart handheld monitor targeting (`--output handheld`):** automatically targets the built-in handheld panel (`eDP-*`, `DSI-*`, `LVDS-*`) even when an external monitor is connected, and falls back silently to the active output on desktops and VMs.
+- **Live Input Preview Bar (40 px, Vietnamese preedit aware)**
+  - A frosted glass strip above the toolbar shows the last part of the focused field, including text covered by the keyboard, with a live caret and underlined composing **preedit** (e.g. `tiếng`, `người`).
+  - Three-layer text source with graceful fallback:
+    1. **Exact Fcitx5 bridge** (`glasskey-bridge`, thin C++ ABI shim for Fcitx5 → Unix datagram socket) streams the real `UpdatePreedit` / `CommitString` events from `fcitx5` + `lotus`.
+    2. **AT-SPI reader (pure Rust)** reads the focused editable field's existing text and caret (including text that was already in the input box); password fields are masked as `•`.
+    3. **Local shadow IME** reproduces Telex/VNI (including Vietnamese diacritics and tone placement) from GlassKey key presses whenever neither source is available.
+  - Preview updates stay completely local in RAM and exit with the UI process.
 - **Zero-RAM-When-Closed Lifecycle**
   - Single-instance toggle over session D-Bus (`io.github.glasskey.UI1`): calling `glasskey-ui --toggle` shows the keyboard if hidden, or cleanly releases all held keys and exits the UI process back to **0 MB RAM** when closed.
 - **Privilege Separation & Safety**
@@ -49,6 +56,8 @@ flowchart LR
     Trigger["Armoury Crate Long-Press (DeckPanel) / Shortcut / CLI"] -->|"glasskey-ui --toggle"| UI["glasskey-ui (User • Iced 0.14 • wlr-layer-shell)"]
     UI <-->|"Session D-Bus\nio.github.glasskey.UI1"| Single["Single-Instance Toggle"]
     UI <-->|"Session D-Bus\norg.fcitx.Fcitx.Controller1"| Fcitx["fcitx5 (IM Pill & Switcher)"]
+    Fcitx -->|"glasskey-bridge addon\nUnix datagram preedit/commit"| UI
+    A11y["AT-SPI focused editable field"] -->|"D-Bus text + caret (fallback)"| UI
     UI -->|"System D-Bus (Polkit)\nio.github.glasskey.Daemon1"| Daemon["glasskeyd (Root • ~3.9 MB RSS)"]
     Daemon -->|"evdev allowlist (82 keys)"| Uinput["/dev/uinput\nGlassKey Virtual Keyboard"]
     Uinput -->|"Native Linux input"| Compositor["Wayland / X11 Compositor → fcitx5 → Active App / Game"]
@@ -61,7 +70,8 @@ GlassKey is organized as a 4-crate Rust 2024 workspace:
 | `crates/glasskey-core` | Zero-dependency Linux `evdev` allowlist (82 keys), 150-unit 5-row layouts (`Main` / `SymFn`), sticky modifier & chord state machine, 2D grid navigation. | Library |
 | `crates/glasskey-ipc` | Shared D-Bus contracts (`io.github.glasskey.Daemon1`, `io.github.glasskey.UI1`) and typed `KeyStep` payloads via `zbus`. | Library |
 | `crates/glasskeyd` | Root systemd daemon owning `/dev/uinput`, Polkit authorization (`io.github.glasskey.inject`), and per-sender stuck-key cleanup. | `root` (systemd system service) |
-| `crates/glasskey-ui` | Floating Optical Liquid Glass keyboard UI (`iced 0.14` + `layershellev` + `wgpu`/`tiny-skia`), hold-to-repeat widget, `fcitx5` pill, and `--output` selector. | User (on-demand) |
+| `crates/glasskey-ui` | Floating Optical Liquid Glass keyboard UI (`iced 0.14` + `layershellev` + `wgpu`/`tiny-skia`), 40 px live preview bar (Fcitx5 bridge + AT-SPI + Telex/VNI shadow IME), hold-to-repeat widget, `fcitx5` pill, and `--output` selector. | User (on-demand) |
+| `packaging/fcitx5` | Thin C++20 ABI shim (`glasskey-bridge`) forwarding Fcitx5 preedit/commit events to GlassKey's Rust listener. | Fcitx5 addon |
 
 ---
 
@@ -82,7 +92,7 @@ Measured directly on an ASUS ROG Ally (1280×720, KDE Plasma 6 Wayland, AMD RADV
 - **Core runtime:** `wayland`, `libxkbcommon`, `systemd`, `polkit`, `dbus`, kernel `uinput` module.
 - **Optional (gracefully degraded if absent):**
   - `vulkan-icd-loader` / `mesa` — GPU rendering via `wgpu` for true transparency and compositor blur (falls back automatically to CPU `tiny-skia`).
-  - `fcitx5` — Input method indicator pill and one-tap switcher (e.g., `EN · US` ↔ `VI · lotus`).
+  - `fcitx5` — Input method indicator pill, one-tap switcher, and exact preedit/commit stream via the bundled `glasskey-bridge` addon (`fcitx5` headers needed only at build time; build dependencies `gcc` and `pkgconf`).
   - **[DeckPanel](https://github.com/trihieuvo/DeckPanel)** — Hardware long-press trigger on ASUS ROG Ally's Armoury Crate button (`QuickAccess2` → `ui_osk`).
 
 ---
@@ -100,7 +110,7 @@ makepkg -f
 sudo pacman -U glasskey-*.pkg.tar.zst
 ```
 
-This installs `/usr/bin/glasskeyd`, `/usr/bin/glasskey-ui`, the desktop entry, D-Bus and Polkit policies, and automatically enables and starts `glasskeyd.service`.
+This installs `/usr/bin/glasskeyd`, `/usr/bin/glasskey-ui`, the Fcitx5 bridge addon (`/usr/lib/fcitx5/libglasskey_bridge.so` + `/usr/share/fcitx5/addon/glasskey-bridge.conf`), the desktop entry, D-Bus and Polkit policies, and automatically enables and starts `glasskeyd.service`. Restart `fcitx5` (or log out/in on KDE Plasma so KWin relaunches it) once after installing the bridge addon.
 
 **Uninstall:**
 
@@ -168,7 +178,7 @@ glasskey-ui [--toggle|--show|--hide] [--backend auto|layer-shell|floating] [--ou
 ## Development & Testing
 
 ```bash
-# Run full workspace unit test suite (76 tests)
+# Run full workspace unit test suite (98 tests)
 cargo test --workspace
 
 # Strict Clippy lint check across all targets
