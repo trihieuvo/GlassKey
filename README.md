@@ -11,7 +11,7 @@
 GlassKey is an on-demand on-screen keyboard designed for handheld PCs (such as the ASUS ROG Ally) and touch-enabled Linux desktops. It renders a pure achromatic **Optical Liquid Glass** overlay (`KeyboardInteractivity::None`, so it never steals focus from your active app or game) and injects real Linux kernel input events through a privilege-separated `/dev/uinput` daemon—working seamlessly across Wayland apps, XWayland, full-screen games, terminals, shortcuts, and input method frameworks like **`fcitx5`** (including Vietnamese Telex/VNI via `fcitx5-lotus`).
 
 <p align="center">
-  <img src="docs/screenshots/glasskey-handheld.png" alt="GlassKey Optical Liquid Glass virtual keyboard on ROG Ally eDP-1" width="760" />
+  <img src="docs/screenshots/glasskey-handheld.png" alt="GlassKey Optical Liquid Glass virtual keyboard with live Vietnamese preview bar on ROG Ally eDP-1" width="760" />
 </p>
 
 ---
