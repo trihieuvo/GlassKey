@@ -6,7 +6,7 @@
 
 pkgname=glasskey
 pkgver=0.1.0
-pkgrel=7
+pkgrel=8
 pkgdesc="Pure Rust Optical Liquid Glass virtual keyboard for Linux"
 arch=('x86_64')
 url="https://github.com/trihieuvo/GlassKey"
