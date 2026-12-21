@@ -13,6 +13,7 @@ libc.workspace = true
 futures-util.workspace = true
 futures-channel.workspace = true
 iced.workspace = true
+bytemuck = { version = "1", features = ["derive"] }
 iced_core = "0.14"
 iced_futures = "0.14"
 iced_graphics = "0.14"

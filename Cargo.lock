@@ -801,6 +801,7 @@ dependencies = [
 name = "glasskey-ui"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "futures-channel",
  "futures-util",
  "glasskey-core",

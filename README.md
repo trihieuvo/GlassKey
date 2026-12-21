@@ -47,6 +47,17 @@ GlassKey is an on-demand on-screen keyboard designed for handheld PCs (such as t
   - Only the tiny `glasskeyd` daemon holds `/dev/uinput` access, validating every D-Bus request through **Polkit** (`io.github.glasskey.inject`) and a strict 82-key allowlist.
   - Tracks pressed keys per D-Bus client and automatically releases orphaned keys on `NameOwnerChanged` if a UI process crashes or disconnects.
 
+
+### Optical Liquid Glass Shader (`wgpu` WGSL)
+
+On the GPU (`wgpu`) layer-shell backend every glass surface is painted by one instanced fragment shader ([`crates/glasskey-ui/src/glass.rs`](crates/glasskey-ui/src/glass.rs)) adapted from the MIT-licensed optical model of [bilalgursen/liquid-glass](https://github.com/bilalgursen/liquid-glass):
+
+- rounded-rect SDF → bevel height field → backdrop refraction with chromatic dispersion and magnification → mip-mapped frost/edge blur → top reflection → inner shading → Fresnel specular rim → caustic → drop shadow, drawn in a single instanced draw call (no extra redraw loop; Iced stays event-driven).
+- **Real backdrop capture on KDE Plasma/KWin:** once per open, the layer behind the overlay is captured through KWin's `org.kde.KWin.ScreenShot2.CaptureActiveScreen` D-Bus service (async, off the UI thread; KWin hides the caller's own windows so the overlay is never in its own backdrop) and uploaded as mip-mapped `uBack` texture so keys/blades truly refract what is behind them.
+- **Automatic fallback:** if capture is unavailable/timed out (GNOME, X11, VMs, gamescope, `GLASSKEY_NO_CAPTURE=1`), the shader composites translucent tint + bevel/rim/caustic/shadow over the compositor's `ext_background_effect_v1` blur. On CPU `tiny-skia` the original Iced gradient theme remains untouched.
+- Glass spring motion: focused-key pulse and layer-switch swell use damped springs (`Spring` in `glass.rs`); DeckPanel keeps its existing `Spring`-driven tab indicator/entrance animations.
+- Disable backdrop capture with `GLASSKEY_NO_CAPTURE=1` if you prefer pure compositor-blur glass or want zero capture work.
+
 ---
 
 ## Architecture

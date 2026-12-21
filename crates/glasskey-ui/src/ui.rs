@@ -1,6 +1,6 @@
 //! Pure Achromatic Optical Liquid Glass UI view, state updates, and runner entry points.
 
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 use glasskey_core::{
     KeyDef, KeyKind, Layer, ModState, Modifier, OskState,
@@ -13,9 +13,11 @@ use iced::{
 };
 
 use crate::{
+    backdrop::BackdropImage,
     cli::OutputTarget,
     fcitx,
     gamepad::PadAction,
+    glass::{self, GlassScene, GlassShape, Spring},
     icons,
     io::{self, IoHandle},
     layer_host,
@@ -38,12 +40,61 @@ const FONT_BOLD: Font = Font {
     ..Font::DEFAULT
 };
 
+#[derive(Debug, Clone, Copy)]
+pub struct GlassAnim {
+    pub layer_swell: Spring,
+    pub focus_pulse: Spring,
+    last_tick: Option<Instant>,
+}
+
+impl GlassAnim {
+    fn new() -> Self {
+        Self {
+            layer_swell: Spring::new(1.0, 18.0, 0.42),
+            focus_pulse: Spring::new(1.0, 17.0, 0.42),
+            last_tick: None,
+        }
+    }
+
+    fn trigger_layer_swell(&mut self) {
+        self.layer_swell.snap_to(0.0);
+        self.layer_swell.set_target(1.0);
+        self.last_tick = Some(Instant::now());
+    }
+
+    fn trigger_focus(&mut self) {
+        self.focus_pulse.snap_to(0.15);
+        self.focus_pulse.set_target(1.0);
+        self.last_tick = Some(Instant::now());
+    }
+
+    pub fn is_animating(&self) -> bool {
+        !self.layer_swell.is_settled() || !self.focus_pulse.is_settled()
+    }
+
+    fn step(&mut self, now: Instant) {
+        let dt = self
+            .last_tick
+            .map_or(1.0 / 60.0, |prev| now.saturating_duration_since(prev).as_secs_f32())
+            .clamp(0.0, 0.05);
+        self.last_tick = Some(now);
+        let a = self.layer_swell.step(dt);
+        let b = self.focus_pulse.step(dt);
+        if !a && !b {
+            self.last_tick = None;
+        }
+    }
+}
+
 pub struct GlassKeyUi {
     osk: OskState,
     repeat: RepeatState,
     im: Option<ImInfo>,
     daemon_status: DaemonStatus,
     render_caps: RenderCaps,
+    backdrop: Option<Arc<BackdropImage>>,
+    capture_started: bool,
+    anim: GlassAnim,
     io: Option<IoHandle>,
     layer_shell_mode: bool,
     gamepad_focus_visible: bool,
@@ -65,7 +116,12 @@ impl GlassKeyUi {
             render_caps: RenderCaps {
                 is_gpu: false,
                 blur_available: false,
+                surface_w: 0.0,
+                surface_h: 0.0,
             },
+            backdrop: None,
+            capture_started: false,
+            anim: GlassAnim::new(),
             io: io::handle(),
             layer_shell_mode,
             gamepad_focus_visible: false,
@@ -156,7 +212,10 @@ fn update(ui: &mut GlassKeyUi, message: Message) -> Task<Message> {
         }
         Message::SwitchLayer(layer) => {
             ui.repeat.stop();
-            ui.osk.set_layer(layer);
+            if ui.osk.layer() != layer {
+                ui.osk.set_layer(layer);
+                ui.anim.trigger_layer_swell();
+            }
             Task::none()
         }
         Message::CycleInputMethod => {
@@ -179,6 +238,7 @@ fn update(ui: &mut GlassKeyUi, message: Message) -> Task<Message> {
                 PadAction::Nav(dir) => {
                     let (dx, dy) = dir.delta();
                     ui.osk.move_focus(dx, dy);
+                    ui.anim.trigger_focus();
                     ui.repeat.start_nav(dir, now);
                 }
                 PadAction::Accept => {
@@ -213,11 +273,17 @@ fn update(ui: &mut GlassKeyUi, message: Message) -> Task<Message> {
                 }
                 PadAction::LayerPrev => {
                     ui.repeat.stop();
-                    ui.osk.set_layer(Layer::Main);
+                    if ui.osk.layer() != Layer::Main {
+                        ui.osk.set_layer(Layer::Main);
+                        ui.anim.trigger_layer_swell();
+                    }
                 }
                 PadAction::LayerNext => {
                     ui.repeat.stop();
-                    ui.osk.set_layer(Layer::SymFn);
+                    if ui.osk.layer() != Layer::SymFn {
+                        ui.osk.set_layer(Layer::SymFn);
+                        ui.anim.trigger_layer_swell();
+                    }
                 }
                 PadAction::CycleIm => {
                     ui.repeat.stop();
@@ -263,6 +329,23 @@ fn update(ui: &mut GlassKeyUi, message: Message) -> Task<Message> {
         }
         Message::RenderCaps(caps) => {
             ui.render_caps = caps;
+            if caps.is_gpu && !ui.capture_started && caps.surface_w > 1.0 && caps.surface_h > 1.0 {
+                ui.capture_started = true;
+                crate::backdrop::spawn_surface_capture(
+                    caps.surface_w,
+                    caps.surface_h,
+                    crate::backdrop::SurfaceAnchor::BottomFullWidth,
+                    "GLASSKEY_NO_CAPTURE",
+                );
+            }
+            Task::none()
+        }
+        Message::Backdrop(image) => {
+            ui.backdrop = Some(image);
+            Task::none()
+        }
+        Message::AnimTick(now) => {
+            ui.anim.step(now);
             Task::none()
         }
         Message::DaemonStatus(status) => {
@@ -288,12 +371,42 @@ fn update(ui: &mut GlassKeyUi, message: Message) -> Task<Message> {
 }
 
 fn subscription(ui: &GlassKeyUi) -> iced::Subscription<Message> {
-    iced::Subscription::batch([
+    let mut subs = vec![
         io::subscription(),
         repeat::subscription(ui.repeat.active()),
         iced::window::close_requests().map(|_| Message::RemoteClose),
         iced::event::listen_with(global_release_event),
-    ])
+        iced::Subscription::run(crate::backdrop::backdrop_stream).map(Message::Backdrop),
+    ];
+    if ui.anim.is_animating() {
+        subs.push(iced::Subscription::run(glass_tick_stream).map(Message::AnimTick));
+    }
+    iced::Subscription::batch(subs)
+}
+
+fn glass_tick_stream() -> impl futures_util::Stream<Item = Instant> + Send + 'static {
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    use futures_util::Stream;
+    use std::time::Duration;
+
+    let (tx, rx) = futures_channel::mpsc::unbounded();
+    std::thread::spawn(move || {
+        while tx.unbounded_send(Instant::now()).is_ok() {
+            std::thread::sleep(Duration::from_millis(16));
+        }
+    });
+
+    struct TickStream(futures_channel::mpsc::UnboundedReceiver<Instant>);
+    impl Stream for TickStream {
+        type Item = Instant;
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Pin::new(&mut self.0).poll_next(cx)
+        }
+    }
+    TickStream(rx)
 }
 
 fn global_release_event(
@@ -332,10 +445,12 @@ fn window_title(_ui: &GlassKeyUi) -> String {
 fn view(ui: &GlassKeyUi) -> Element<'_, Message> {
     let is_gpu = ui.layer_shell_mode && ui.render_caps.is_gpu;
     let blur_active = is_gpu && ui.render_caps.blur_available;
+    let shader_active = is_gpu;
+    let scene = build_glass_scene(ui, shader_active);
 
-    let preview_bar = preview_bar(ui);
+    let preview_bar = preview_bar(ui, shader_active);
     let top_bar = utility_bar(ui);
-    let key_grid = key_grid(ui);
+    let key_grid = key_grid(ui, shader_active);
 
     let inner_content = column![preview_bar, top_bar, key_grid]
         .spacing(theme::SECTION_GAP)
@@ -346,15 +461,31 @@ fn view(ui: &GlassKeyUi) -> Element<'_, Message> {
         .padding(theme::DOCK_PAD)
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(theme::dock_inner_style(blur_active));
+        .style(move |theme: &Theme| {
+            if shader_active {
+                theme::dock_inner_shader_style(theme)
+            } else {
+                theme::dock_inner_style(blur_active)(theme)
+            }
+        });
 
-    let dock_layered: Element<'_, Message> = stack![
-        dock_inner,
-        PassiveOverlay::new(icons::glass_specular_rim(theme::RADIUS_DOCK)),
-    ]
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .into();
+    let dock_layered: Element<'_, Message> = if shader_active {
+        stack![
+            glass::glass_layer::<Message>(scene),
+            dock_inner,
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    } else {
+        stack![
+            dock_inner,
+            PassiveOverlay::new(icons::glass_specular_rim(theme::RADIUS_DOCK)),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    };
 
     let dock = container(dock_layered)
         .width(Length::Fill)
@@ -384,7 +515,246 @@ fn view(ui: &GlassKeyUi) -> Element<'_, Message> {
         .into()
 }
 
-fn preview_bar(ui: &GlassKeyUi) -> Element<'_, Message> {
+fn build_glass_scene(ui: &GlassKeyUi, shader_active: bool) -> Arc<GlassScene> {
+    let w = if ui.render_caps.surface_w > 1.0 {
+        ui.render_caps.surface_w
+    } else {
+        1280.0
+    };
+    let h = if ui.render_caps.surface_h > 1.0 {
+        ui.render_caps.surface_h
+    } else {
+        theme::LAYER_SURFACE_HEIGHT_GPU as f32
+    };
+    let has_backdrop = ui.backdrop.is_some();
+    let mut scene = GlassScene::new(w, h);
+    if !shader_active {
+        return Arc::new(scene);
+    }
+    scene.backdrop = ui.backdrop.clone();
+    let blur_active = ui.render_caps.blur_available;
+
+    let dock_x = theme::SHADOW_PAD_LEFT;
+    let dock_y = theme::SHADOW_PAD_TOP;
+    let dock_w = (w - theme::SHADOW_PAD_LEFT - theme::SHADOW_PAD_RIGHT).max(1.0);
+    let dock_h = (h - theme::SHADOW_PAD_TOP - theme::SHADOW_PAD_BOTTOM).max(1.0);
+
+    // Floating obsidian dock: clear dark glass with true refraction when a
+    // backdrop is captured, translucent compositing over compositor blur otherwise.
+    let shell_cover = if has_backdrop {
+        0.50
+    } else if blur_active {
+        0.56
+    } else {
+        0.87
+    };
+    let shell = GlassShape::new(dock_x, dock_y, dock_w, dock_h, theme::RADIUS_DOCK)
+        .tint(12.0 / 255.0, 14.0 / 255.0, 18.0 / 255.0, shell_cover)
+        .refract_ratio(if has_backdrop { 0.10 } else { 0.0 })
+        .dispersion(0.14)
+        .magnify(0.012)
+        .frost(if has_backdrop { 0.05 } else { 0.08 })
+        .blur(if has_backdrop { 0.8 } else { 0.35 }, 2.2)
+        .rim(if has_backdrop { 0.88 } else { 0.72 })
+        .top_refl(0.34)
+        .inner(if blur_active || has_backdrop { 0.30 } else { 0.22 })
+        .caustic(0.055)
+        .saturation(1.14)
+        .edge_clear(0.30)
+        .shadow(0.0, 22.0, 8.0)
+        .light(1.0);
+    scene.push(shell);
+
+    let pad = theme::DOCK_PAD;
+    let content_x = dock_x + pad.left;
+    let content_y = dock_y + pad.top;
+    let content_w = (dock_w - pad.left - pad.right).max(1.0);
+    let content_h = (dock_h - pad.top - pad.bottom).max(1.0);
+
+    // Live preview strip (subtle frosted clear glass).
+    scene.push(
+        GlassShape::new(
+            content_x,
+            content_y,
+            content_w,
+            theme::PREVIEW_BAR_HEIGHT,
+            theme::RADIUS_PILL,
+        )
+        .tint(1.0, 1.0, 1.0, if has_backdrop { 0.055 } else { 0.075 })
+        .refract_ratio(if has_backdrop { 0.16 } else { 0.0 })
+        .dispersion(0.10)
+        .blur(if has_backdrop { 0.5 } else { 0.30 }, 1.8)
+        .frost(0.02)
+        .rim(0.58)
+        .top_refl(0.28)
+        .inner(0.13)
+        .caustic(0.025)
+        .saturation(1.10)
+        .edge_clear(0.22)
+        .shadow(0.10, 8.0, 2.0),
+    );
+
+    // Responsive key grid: same geometry as the Iced layout (150-unit rows).
+    let grid_x = content_x;
+    let grid_y = content_y
+        + theme::PREVIEW_BAR_HEIGHT
+        + theme::SECTION_GAP
+        + theme::TOP_BAR_HEIGHT
+        + theme::SECTION_GAP;
+    let grid_w = content_w;
+    let grid_h = (content_y + content_h - grid_y).max(1.0);
+    let layer_rows = rows(ui.osk.layer());
+    let row_count = layer_rows.len() as f32;
+    let row_h = ((grid_h - theme::ROW_GAP * (row_count - 1.0)) / row_count).max(1.0);
+
+    let caps_lock = ui.osk.caps_lock();
+    let focus_visible = ui.gamepad_focus_visible;
+    let focus = ui.osk.focus();
+    let focus_pulse = ui.anim.focus_pulse.value.clamp(0.0, 1.15);
+    let swell = ui.anim.layer_swell.value.clamp(0.75, 1.08);
+    let center_x = grid_x + grid_w * 0.5;
+    let center_y = grid_y + grid_h * 0.5;
+
+    let mut y = grid_y;
+    for (r_idx, key_row) in layer_rows.iter().enumerate() {
+        let total_units: f32 = key_row.iter().map(|k| k.width_units as f32).sum();
+        let gaps = theme::KEY_GAP * key_row.len().saturating_sub(1) as f32;
+        let usable = (grid_w - gaps).max(1.0);
+        let mut x = grid_x;
+        for (c_idx, key_def) in key_row.iter().enumerate() {
+            let kw = usable * (key_def.width_units as f32 / total_units.max(1.0));
+            let is_focused = focus_visible && focus == (r_idx, c_idx);
+            let dimmed = focus_visible && !is_focused;
+            let (style_kind, _) = key_style_for(ui, key_def, caps_lock);
+
+            // Layer-switch swell scales the grid gently around its center.
+            let sx = center_x + (x - center_x) * swell;
+            let sw = kw * swell;
+            let sy = center_y + (y - center_y) * swell;
+            let sh = row_h * swell;
+
+            // Focus pulse lifts and widens the focused key with a spring.
+            let grow = if is_focused { focus_pulse * 1.8 } else { 0.0 };
+
+            let shape = match style_kind {
+                KeyStyleKind::Alpha => {
+                    let mut s = GlassShape::new(
+                        sx - grow,
+                        sy - grow,
+                        sw + grow * 2.0,
+                        sh + grow * 2.0,
+                        theme::RADIUS_KEY,
+                    )
+                    .tint(1.0, 1.0, 1.0, if has_backdrop { 0.060 } else { 0.10 })
+                    .refract_ratio(if has_backdrop { 0.22 } else { 0.0 })
+                    .dispersion(0.14)
+                    .magnify(0.018)
+                    .frost(0.02)
+                    .blur(if has_backdrop { 0.55 } else { 0.30 }, 1.9)
+                    .rim(0.76)
+                    .top_refl(0.30)
+                    .inner(0.16)
+                    .caustic(0.03)
+                    .saturation(1.12)
+                    .edge_clear(0.26)
+                    .shadow(0.12, 8.0, 2.5)
+                    .light(1.0);
+                    if is_focused {
+                        s = s
+                            .cover(if has_backdrop { 0.20 } else { 0.26 })
+                            .rim(1.35)
+                            .inner(0.10)
+                            .top_refl(0.48)
+                            .frost(0.10)
+                            .shadow(0.26, 12.0, 4.0)
+                            .light(1.08);
+                    } else if dimmed {
+                        s = s
+                            .cover(if has_backdrop { 0.035 } else { 0.055 })
+                            .rim(0.34)
+                            .inner(0.10)
+                            .shadow(0.05, 6.0, 1.5)
+                            .light(0.78);
+                    }
+                    s
+                }
+                KeyStyleKind::Special => {
+                    let mut s = if is_focused {
+                        GlassShape::new(
+                            sx - grow,
+                            sy - grow,
+                            sw + grow * 2.0,
+                            sh + grow * 2.0,
+                            theme::RADIUS_KEY,
+                        )
+                        .tint(1.0, 1.0, 1.0, if has_backdrop { 0.22 } else { 0.26 })
+                        .refract_ratio(if has_backdrop { 0.20 } else { 0.0 })
+                        .dispersion(0.12)
+                        .frost(if has_backdrop { 0.18 } else { 0.30 })
+                        .rim(1.35)
+                        .top_refl(0.42)
+                        .inner(0.10)
+                        .caustic(0.03)
+                        .saturation(1.10)
+                        .edge_clear(0.26)
+                        .shadow(0.26, 12.0, 4.0)
+                        .light(1.08)
+                    } else {
+                        GlassShape::new(
+                            sx - grow,
+                            sy - grow,
+                            sw + grow * 2.0,
+                            sh + grow * 2.0,
+                            theme::RADIUS_KEY,
+                        )
+                        .tint(0.0, 0.0, 0.0, 0.30)
+                        .refract_ratio(if has_backdrop { 0.19 } else { 0.0 })
+                        .dispersion(0.13)
+                        .frost(if has_backdrop { 0.13 } else { 0.18 })
+                        .rim(0.56)
+                        .top_refl(0.24)
+                        .inner(0.38)
+                        .caustic(0.04)
+                        .saturation(1.10)
+                        .edge_clear(0.24)
+                        .shadow(0.16, 8.0, 2.5)
+                        .light(if dimmed { 0.80 } else { 1.0 })
+                    };
+                    if dimmed {
+                        s = s.cover(0.36).rim(0.26).inner(0.32);
+                    }
+                    s
+                }
+                KeyStyleKind::ActiveCrystal => GlassShape::new(
+                    sx - grow,
+                    sy - grow,
+                    sw + grow * 2.0,
+                    sh + grow * 2.0,
+                    theme::RADIUS_KEY,
+                )
+                .tint(246.0 / 255.0, 249.0 / 255.0, 254.0 / 255.0, 0.93)
+                .refract_ratio(if has_backdrop { 0.07 } else { 0.0 })
+                .dispersion(0.06)
+                .frost(0.93)
+                .rim(0.52 + if is_focused { focus_pulse * 0.45 } else { 0.0 })
+                .top_refl(0.36)
+                .inner(0.09)
+                .caustic(0.04)
+                .saturation(1.02)
+                .edge_clear(0.10)
+                .shadow(0.22, 10.0, 4.0)
+                .light(1.0),
+            };
+            scene.push(shape);
+            x += kw + theme::KEY_GAP;
+        }
+        y += row_h + theme::ROW_GAP;
+    }
+
+    Arc::new(scene)
+}
+
+fn preview_bar(ui: &GlassKeyUi, shader_active: bool) -> Element<'_, Message> {
     let line = ui.preview.line(Instant::now());
     let content: Element<'_, Message> = if line.is_placeholder() {
         text("Gõ để xem trước…")
@@ -403,7 +773,13 @@ fn preview_bar(ui: &GlassKeyUi) -> Element<'_, Message> {
         .align_x(Alignment::Start)
         .align_y(Alignment::Center)
         .clip(true)
-        .style(theme::preview_bar_style)
+        .style(move |theme: &Theme| {
+            if shader_active {
+                theme::preview_bar_shader_style(theme)
+            } else {
+                theme::preview_bar_style(theme)
+            }
+        })
         .into()
 }
 
@@ -602,7 +978,7 @@ fn shortcut_badge_for_key(id: &str) -> Option<&'static str> {
     }
 }
 
-fn key_grid(ui: &GlassKeyUi) -> Element<'_, Message> {
+fn key_grid(ui: &GlassKeyUi, shader_active: bool) -> Element<'_, Message> {
     let shift_active = ui.osk.is_shift_active();
     let caps_lock = ui.osk.caps_lock();
     let layer_rows = rows(ui.osk.layer());
@@ -619,7 +995,7 @@ fn key_grid(ui: &GlassKeyUi) -> Element<'_, Message> {
             .height(Length::Fill);
 
         for (c_idx, key_def) in key_row.iter().enumerate() {
-            r = r.push(keycap_widget(ui, r_idx, c_idx, key_def, shift_active, caps_lock));
+            r = r.push(keycap_widget(ui, r_idx, c_idx, key_def, shift_active, caps_lock, shader_active));
         }
         col = col.push(r);
     }
@@ -627,15 +1003,12 @@ fn key_grid(ui: &GlassKeyUi) -> Element<'_, Message> {
     col.into()
 }
 
-fn keycap_widget<'a>(
-    ui: &'a GlassKeyUi,
-    row_idx: usize,
-    col_idx: usize,
-    key: &'static KeyDef,
-    shift_active: bool,
+fn key_style_for(
+    ui: &GlassKeyUi,
+    key: &KeyDef,
     caps_lock: bool,
-) -> Element<'a, Message> {
-    let (style_kind, indicator_solid) = match key.kind {
+) -> (KeyStyleKind, Option<bool>) {
+    match key.kind {
         KeyKind::Modifier(m) => match ui.osk.mod_state(m) {
             ModState::Off => (KeyStyleKind::Special, None),
             ModState::OneShot => (KeyStyleKind::ActiveCrystal, Some(false)),
@@ -657,12 +1030,25 @@ fn keycap_widget<'a>(
                 (KeyStyleKind::Alpha, None)
             }
         }
-    };
+    }
+}
+
+fn keycap_widget<'a>(
+    ui: &'a GlassKeyUi,
+    row_idx: usize,
+    col_idx: usize,
+    key: &'static KeyDef,
+    shift_active: bool,
+    caps_lock: bool,
+    shader_active: bool,
+) -> Element<'a, Message> {
+    let (style_kind, indicator_solid) = key_style_for(ui, key, caps_lock);
 
     let is_focused = ui.gamepad_focus_visible && ui.osk.focus() == (row_idx, col_idx);
     let dimmed = ui.gamepad_focus_visible && !is_focused;
     let is_gpu = ui.layer_shell_mode && ui.render_caps.is_gpu;
-    let visual = KeyVisual::new(style_kind, is_focused, dimmed, is_gpu);
+    let visual = KeyVisual::new(style_kind, is_focused, dimmed, is_gpu)
+        .with_shader_bg(shader_active);
 
     let active_crystal = style_kind == KeyStyleKind::ActiveCrystal;
     let primary_color = if active_crystal {

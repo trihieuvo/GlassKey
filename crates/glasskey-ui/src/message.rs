@@ -1,8 +1,10 @@
 //! Messages shared between the UI, layer-shell host, and background IPC worker.
 
+use std::sync::Arc;
+
 use glasskey_core::Layer;
 
-use crate::{gamepad::PadAction, repeat::PointerSource};
+use crate::{backdrop::BackdropImage, gamepad::PadAction, repeat::PointerSource};
 
 /// Event streamed from the thin Fcitx5 bridge addon (exact IME preedit/commit).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,10 +22,13 @@ pub struct AtspiSnapshot {
     pub password: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RenderCaps {
     pub is_gpu: bool,
     pub blur_available: bool,
+    /// Logical layer-surface size (used to build the glass scene).
+    pub surface_w: f32,
+    pub surface_h: f32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +57,8 @@ pub enum Message {
     CloseRequested,
     RemoteClose,
     RenderCaps(RenderCaps),
+    Backdrop(Arc<BackdropImage>),
+    AnimTick(std::time::Instant),
     DaemonStatus(DaemonStatus),
     FcitxChanged(Option<ImInfo>),
     GamepadConnected(bool),

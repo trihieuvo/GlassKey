@@ -302,6 +302,34 @@ pub fn dock_inner_style(blur_active: bool) -> impl Fn(&Theme) -> container::Styl
     }
 }
 
+/// Transparent inner style when the optical glass shader paints the dock.
+pub fn dock_inner_shader_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: None,
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: RADIUS_DOCK.into(),
+        },
+        text_color: Some(TEXT_PRIMARY),
+        ..container::Style::default()
+    }
+}
+
+/// Transparent preview bar style when the optical glass shader paints it.
+pub fn preview_bar_shader_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: None,
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: RADIUS_PILL.into(),
+        },
+        text_color: Some(TEXT_PRIMARY),
+        ..container::Style::default()
+    }
+}
+
 pub fn preview_bar_style(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(rgba(255, 255, 255, 0.065))),
@@ -392,6 +420,8 @@ pub struct KeyVisual {
     pub focused: bool,
     pub dimmed: bool,
     pub is_gpu: bool,
+    /// True when the optical glass shader paints this key's background.
+    pub shader_bg: bool,
 }
 
 impl KeyVisual {
@@ -401,7 +431,13 @@ impl KeyVisual {
             focused,
             dimmed,
             is_gpu,
+            shader_bg: false,
         }
+    }
+
+    pub const fn with_shader_bg(mut self, shader_bg: bool) -> Self {
+        self.shader_bg = shader_bg;
+        self
     }
 }
 
@@ -409,6 +445,37 @@ pub fn key_button_style(visual: KeyVisual) -> impl Fn(&Theme, button::Status) ->
     move |_theme, status| {
         let hovered = matches!(status, button::Status::Hovered);
         let pressed = matches!(status, button::Status::Pressed);
+
+        if visual.shader_bg {
+            // Background glass is drawn by the optical shader; keep only
+            // interaction feedback overlays and accessible text colours.
+            let text_color = match (visual.kind, visual.focused, visual.dimmed, hovered || pressed) {
+                (KeyStyleKind::ActiveCrystal, _, _, _) => ON_CRYSTAL,
+                (_, true, _, _) => TEXT_PRIMARY,
+                (KeyStyleKind::Special, false, true, false) => TEXT_DIM_SECONDARY,
+                (KeyStyleKind::Special, false, _, _) => TEXT_SECONDARY,
+                (_, false, true, false) => TEXT_DIM_PRIMARY,
+                _ => TEXT_PRIMARY,
+            };
+            let (overlay, border_width, border_color) = if pressed {
+                (Background::Color(rgba(255, 255, 255, 0.12)), 0.0, Color::TRANSPARENT)
+            } else if hovered {
+                (Background::Color(rgba(255, 255, 255, 0.055)), 0.0, Color::TRANSPARENT)
+            } else {
+                (Background::Color(Color::TRANSPARENT), 0.0, Color::TRANSPARENT)
+            };
+            return button::Style {
+                background: Some(overlay),
+                text_color,
+                border: Border {
+                    color: border_color,
+                    width: border_width,
+                    radius: RADIUS_KEY.into(),
+                },
+                shadow: Shadow::default(),
+                snap: true,
+            };
+        }
 
         if visual.focused {
             let (bg, border_color, text_color) = match visual.kind {

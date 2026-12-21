@@ -1,6 +1,8 @@
 mod atspi;
+mod backdrop;
 mod cli;
 mod fcitx;
+mod glass;
 mod gamepad;
 mod icons;
 mod io;
