@@ -56,11 +56,11 @@ pub const SECTION_GAP: f32 = 8.0;
 // Concentric corner radii
 // ---------------------------------------------------------------------------
 
-pub const RADIUS_DOCK: f32 = 16.0;
-pub const RADIUS_KEY: f32 = 8.0;
-pub const RADIUS_TRACK: f32 = 9.0;
-pub const RADIUS_PILL: f32 = 7.0;
-pub const RADIUS_BANNER: f32 = 8.0;
+pub const RADIUS_DOCK: f32 = 24.0;
+pub const RADIUS_KEY: f32 = 11.0;
+pub const RADIUS_TRACK: f32 = 14.0;
+pub const RADIUS_PILL: f32 = 12.0;
+pub const RADIUS_BANNER: f32 = 10.0;
 pub const RADIUS_FULL: f32 = 999.0;
 
 // ---------------------------------------------------------------------------
@@ -151,11 +151,11 @@ pub const RIM_CRYSTAL: Color = rgba(255, 255, 255, 0.96);
 
 // Text hierarchy (pure achromatic grayscale — zero blue bias)
 pub const TEXT_PRIMARY: Color = rgba(252, 252, 252, 0.98);
-pub const TEXT_SECONDARY: Color = rgba(222, 222, 222, 0.90);
-pub const TEXT_MUTED: Color = rgba(188, 188, 188, 0.72);
-pub const TEXT_HINT: Color = rgba(208, 208, 208, 0.78);
-pub const TEXT_DIM_PRIMARY: Color = rgba(214, 214, 214, 0.78);
-pub const TEXT_DIM_SECONDARY: Color = rgba(196, 196, 196, 0.70);
+pub const TEXT_SECONDARY: Color = rgba(232, 232, 232, 0.92);
+pub const TEXT_MUTED: Color = rgba(218, 218, 218, 0.84);
+pub const TEXT_HINT: Color = rgba(232, 232, 232, 0.88);
+pub const TEXT_DIM_PRIMARY: Color = rgba(224, 224, 224, 0.84);
+pub const TEXT_DIM_SECONDARY: Color = rgba(212, 212, 212, 0.78);
 
 // Pure achromatic status & close-hover tokens (high-contrast frosted neutral glass)
 pub const WARN_TEXT: Color = rgba(248, 248, 248, 0.96);

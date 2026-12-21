@@ -539,28 +539,28 @@ fn build_glass_scene(ui: &GlassKeyUi, shader_active: bool) -> Arc<GlassScene> {
     let dock_w = (w - theme::SHADOW_PAD_LEFT - theme::SHADOW_PAD_RIGHT).max(1.0);
     let dock_h = (h - theme::SHADOW_PAD_TOP - theme::SHADOW_PAD_BOTTOM).max(1.0);
 
-    // Floating obsidian dock: clear dark glass with true refraction when a
-    // backdrop is captured, translucent compositing over compositor blur otherwise.
+    // Floating obsidian dock: Clear Balanced Liquid Glass v2.1 synced with DeckPanel.
     let shell_cover = if has_backdrop {
-        0.50
+        0.07
     } else if blur_active {
-        0.56
+        0.55
     } else {
         0.87
     };
     let shell = GlassShape::new(dock_x, dock_y, dock_w, dock_h, theme::RADIUS_DOCK)
-        .tint(12.0 / 255.0, 14.0 / 255.0, 18.0 / 255.0, shell_cover)
+        .tint(14.0 / 255.0, 15.0 / 255.0, 17.0 / 255.0, shell_cover)
+        .adaptive_dark(if has_backdrop { 0.48 } else { 0.0 })
         .refract_ratio(if has_backdrop { 0.10 } else { 0.0 })
-        .dispersion(0.14)
-        .magnify(0.012)
-        .frost(if has_backdrop { 0.05 } else { 0.08 })
-        .blur(if has_backdrop { 0.8 } else { 0.35 }, 2.2)
-        .rim(if has_backdrop { 0.88 } else { 0.72 })
-        .top_refl(0.34)
-        .inner(if blur_active || has_backdrop { 0.30 } else { 0.22 })
-        .caustic(0.055)
-        .saturation(1.14)
-        .edge_clear(0.30)
+        .dispersion(0.34)
+        .magnify(0.015)
+        .frost(if has_backdrop { 0.0 } else { 0.04 })
+        .blur(if has_backdrop { 0.50 } else { 0.35 }, 1.65)
+        .rim(if has_backdrop { 1.12 } else { 0.80 })
+        .top_refl(0.36)
+        .inner(if blur_active || has_backdrop { 0.12 } else { 0.16 })
+        .caustic(0.085)
+        .saturation(1.22)
+        .edge_clear(0.46)
         .shadow(0.0, 22.0, 8.0)
         .light(1.0);
     scene.push(shell);
@@ -571,7 +571,7 @@ fn build_glass_scene(ui: &GlassKeyUi, shader_active: bool) -> Arc<GlassScene> {
     let content_w = (dock_w - pad.left - pad.right).max(1.0);
     let content_h = (dock_h - pad.top - pad.bottom).max(1.0);
 
-    // Live preview strip (subtle frosted clear glass).
+    // Live preview strip (clear neutral glass with subtle adaptive darkening on pure white).
     scene.push(
         GlassShape::new(
             content_x,
@@ -580,17 +580,23 @@ fn build_glass_scene(ui: &GlassKeyUi, shader_active: bool) -> Arc<GlassScene> {
             theme::PREVIEW_BAR_HEIGHT,
             theme::RADIUS_PILL,
         )
-        .tint(1.0, 1.0, 1.0, if has_backdrop { 0.055 } else { 0.075 })
-        .refract_ratio(if has_backdrop { 0.16 } else { 0.0 })
-        .dispersion(0.10)
-        .blur(if has_backdrop { 0.5 } else { 0.30 }, 1.8)
-        .frost(0.02)
-        .rim(0.58)
-        .top_refl(0.28)
-        .inner(0.13)
-        .caustic(0.025)
-        .saturation(1.10)
-        .edge_clear(0.22)
+        .tint(
+            if has_backdrop { 0.035 } else { 1.0 },
+            if has_backdrop { 0.038 } else { 1.0 },
+            if has_backdrop { 0.042 } else { 1.0 },
+            if has_backdrop { 0.12 } else { 0.075 },
+        )
+        .adaptive_dark(if has_backdrop { 0.50 } else { 0.0 })
+        .refract_ratio(if has_backdrop { 0.18 } else { 0.0 })
+        .dispersion(0.32)
+        .blur(if has_backdrop { 0.55 } else { 0.30 }, 1.65)
+        .frost(if has_backdrop { 0.0 } else { 0.02 })
+        .rim(0.96)
+        .top_refl(0.32)
+        .inner(0.11)
+        .caustic(0.06)
+        .saturation(1.20)
+        .edge_clear(0.42)
         .shadow(0.10, 8.0, 2.0),
     );
 
@@ -645,36 +651,56 @@ fn build_glass_scene(ui: &GlassKeyUi, shader_active: bool) -> Arc<GlassScene> {
                         sh + grow * 2.0,
                         theme::RADIUS_KEY,
                     )
-                    .tint(1.0, 1.0, 1.0, if has_backdrop { 0.060 } else { 0.10 })
-                    .refract_ratio(if has_backdrop { 0.22 } else { 0.0 })
-                    .dispersion(0.14)
-                    .magnify(0.018)
-                    .frost(0.02)
-                    .blur(if has_backdrop { 0.55 } else { 0.30 }, 1.9)
-                    .rim(0.76)
-                    .top_refl(0.30)
-                    .inner(0.16)
-                    .caustic(0.03)
-                    .saturation(1.12)
-                    .edge_clear(0.26)
-                    .shadow(0.12, 8.0, 2.5)
+                    .tint(
+                        if has_backdrop { 0.065 } else { 1.0 },
+                        if has_backdrop { 0.070 } else { 1.0 },
+                        if has_backdrop { 0.076 } else { 1.0 },
+                        if has_backdrop { 0.08 } else { 0.10 },
+                    )
+                    .adaptive_dark(if has_backdrop { 0.54 } else { 0.0 })
+                    .refract_ratio(if has_backdrop { 0.26 } else { 0.0 })
+                    .dispersion(0.36)
+                    .magnify(0.025)
+                    .frost(if has_backdrop { 0.0 } else { 0.02 })
+                    .blur(if has_backdrop { 0.38 } else { 0.30 }, 1.45)
+                    .rim(1.18)
+                    .top_refl(0.40)
+                    .inner(0.10)
+                    .caustic(0.07)
+                    .saturation(1.24)
+                    .edge_clear(0.48)
+                    .shadow(0.11, 8.0, 2.5)
                     .light(1.0);
                     if is_focused {
                         s = s
-                            .cover(if has_backdrop { 0.20 } else { 0.26 })
-                            .rim(1.35)
-                            .inner(0.10)
-                            .top_refl(0.48)
-                            .frost(0.10)
-                            .shadow(0.26, 12.0, 4.0)
-                            .light(1.08);
+                            .tint(
+                                if has_backdrop { 0.18 } else { 1.0 },
+                                if has_backdrop { 0.185 } else { 1.0 },
+                                if has_backdrop { 0.195 } else { 1.0 },
+                                if has_backdrop { 0.14 } else { 0.26 },
+                            )
+                            .adaptive_dark(if has_backdrop { 0.48 } else { 0.0 })
+                            .dispersion(0.38)
+                            .rim(1.65)
+                            .inner(0.07)
+                            .top_refl(0.50)
+                            .caustic(0.09)
+                            .frost(0.02)
+                            .shadow(0.24, 12.0, 4.0)
+                            .light(1.10);
                     } else if dimmed {
                         s = s
-                            .cover(if has_backdrop { 0.035 } else { 0.055 })
-                            .rim(0.34)
-                            .inner(0.10)
+                            .tint(
+                                if has_backdrop { 0.055 } else { 1.0 },
+                                if has_backdrop { 0.058 } else { 1.0 },
+                                if has_backdrop { 0.062 } else { 1.0 },
+                                if has_backdrop { 0.07 } else { 0.055 },
+                            )
+                            .adaptive_dark(if has_backdrop { 0.54 } else { 0.0 })
+                            .rim(0.55)
+                            .inner(0.08)
                             .shadow(0.05, 6.0, 1.5)
-                            .light(0.78);
+                            .light(0.86);
                     }
                     s
                 }
@@ -687,18 +713,25 @@ fn build_glass_scene(ui: &GlassKeyUi, shader_active: bool) -> Arc<GlassScene> {
                             sh + grow * 2.0,
                             theme::RADIUS_KEY,
                         )
-                        .tint(1.0, 1.0, 1.0, if has_backdrop { 0.22 } else { 0.26 })
-                        .refract_ratio(if has_backdrop { 0.20 } else { 0.0 })
-                        .dispersion(0.12)
-                        .frost(if has_backdrop { 0.18 } else { 0.30 })
-                        .rim(1.35)
-                        .top_refl(0.42)
-                        .inner(0.10)
-                        .caustic(0.03)
-                        .saturation(1.10)
-                        .edge_clear(0.26)
-                        .shadow(0.26, 12.0, 4.0)
-                        .light(1.08)
+                        .tint(
+                            if has_backdrop { 0.18 } else { 1.0 },
+                            if has_backdrop { 0.185 } else { 1.0 },
+                            if has_backdrop { 0.195 } else { 1.0 },
+                            if has_backdrop { 0.14 } else { 0.26 },
+                        )
+                        .adaptive_dark(if has_backdrop { 0.48 } else { 0.0 })
+                        .refract_ratio(if has_backdrop { 0.26 } else { 0.0 })
+                        .dispersion(0.38)
+                        .blur(if has_backdrop { 0.40 } else { 0.30 }, 1.45)
+                        .frost(if has_backdrop { 0.02 } else { 0.26 })
+                        .rim(1.65)
+                        .top_refl(0.50)
+                        .inner(0.07)
+                        .caustic(0.09)
+                        .saturation(1.22)
+                        .edge_clear(0.46)
+                        .shadow(0.24, 12.0, 4.0)
+                        .light(1.10)
                     } else {
                         GlassShape::new(
                             sx - grow,
@@ -707,21 +740,23 @@ fn build_glass_scene(ui: &GlassKeyUi, shader_active: bool) -> Arc<GlassScene> {
                             sh + grow * 2.0,
                             theme::RADIUS_KEY,
                         )
-                        .tint(0.0, 0.0, 0.0, 0.30)
-                        .refract_ratio(if has_backdrop { 0.19 } else { 0.0 })
-                        .dispersion(0.13)
-                        .frost(if has_backdrop { 0.13 } else { 0.18 })
-                        .rim(0.56)
-                        .top_refl(0.24)
-                        .inner(0.38)
-                        .caustic(0.04)
-                        .saturation(1.10)
-                        .edge_clear(0.24)
-                        .shadow(0.16, 8.0, 2.5)
-                        .light(if dimmed { 0.80 } else { 1.0 })
+                        .tint(0.028, 0.031, 0.036, if has_backdrop { 0.18 } else { 0.30 })
+                        .adaptive_dark(if has_backdrop { 0.46 } else { 0.0 })
+                        .refract_ratio(if has_backdrop { 0.22 } else { 0.0 })
+                        .dispersion(0.32)
+                        .blur(if has_backdrop { 0.50 } else { 0.30 }, 1.55)
+                        .frost(if has_backdrop { 0.01 } else { 0.16 })
+                        .rim(0.84)
+                        .top_refl(0.30)
+                        .inner(0.18)
+                        .caustic(0.06)
+                        .saturation(1.20)
+                        .edge_clear(0.42)
+                        .shadow(0.14, 8.0, 2.5)
+                        .light(if dimmed { 0.86 } else { 1.0 })
                     };
                     if dimmed {
-                        s = s.cover(0.36).rim(0.26).inner(0.32);
+                        s = s.cover(if has_backdrop { 0.20 } else { 0.36 }).rim(0.42).inner(0.16);
                     }
                     s
                 }
@@ -734,9 +769,9 @@ fn build_glass_scene(ui: &GlassKeyUi, shader_active: bool) -> Arc<GlassScene> {
                 )
                 .tint(246.0 / 255.0, 249.0 / 255.0, 254.0 / 255.0, 0.93)
                 .refract_ratio(if has_backdrop { 0.07 } else { 0.0 })
-                .dispersion(0.06)
+                .dispersion(0.14)
                 .frost(0.93)
-                .rim(0.52 + if is_focused { focus_pulse * 0.45 } else { 0.0 })
+                .rim(0.68 + if is_focused { focus_pulse * 0.45 } else { 0.0 })
                 .top_refl(0.36)
                 .inner(0.09)
                 .caustic(0.04)
