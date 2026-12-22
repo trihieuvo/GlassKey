@@ -50,13 +50,14 @@ GlassKey is an on-demand on-screen keyboard designed for handheld PCs (such as t
 
 ### Optical Liquid Glass Shader (`wgpu` WGSL)
 
-On the GPU (`wgpu`) layer-shell backend every glass surface is painted by one instanced fragment shader ([`crates/glasskey-ui/src/glass.rs`](crates/glasskey-ui/src/glass.rs)) adapted from the MIT-licensed optical model of [bilalgursen/liquid-glass](https://github.com/bilalgursen/liquid-glass):
+On the GPU (`wgpu`) layer-shell backend every glass surface is painted by one fragment shader ([`crates/glasskey-ui/src/glass.rs`](crates/glasskey-ui/src/glass.rs)), with optics adapted from the MIT-licensed [bilalgursen/liquid-glass](https://github.com/bilalgursen/liquid-glass). `glass.rs`, `surface.rs` and `backdrop.rs` are identical in GlassKey and DeckPanel.
 
-- rounded-rect SDF → bevel height field → backdrop refraction with chromatic dispersion and magnification → mip-mapped frost/edge blur → top reflection → inner shading → Fresnel specular rim → caustic → drop shadow, drawn in a single instanced draw call (no extra redraw loop; Iced stays event-driven).
-- **Real backdrop capture on KDE Plasma/KWin:** once per open, the layer behind the overlay is captured through KWin's `org.kde.KWin.ScreenShot2.CaptureActiveScreen` D-Bus service (async, off the UI thread; KWin hides the caller's own windows so the overlay is never in its own backdrop) and uploaded as mip-mapped `uBack` texture so keys/blades truly refract what is behind them.
-- **Automatic fallback:** if capture is unavailable/timed out (GNOME, X11, VMs, gamescope, `GLASSKEY_NO_CAPTURE=1`), the shader composites translucent tint + bevel/rim/caustic/shadow over the compositor's `ext_background_effect_v1` blur. On CPU `tiny-skia` the original Iced gradient theme remains untouched.
-- Glass spring motion: focused-key pulse and layer-switch swell use damped springs (`Spring` in `glass.rs`); DeckPanel keeps its existing `Spring`-driven tab indicator/entrance animations.
-- Disable backdrop capture with `GLASSKEY_NO_CAPTURE=1` if you prefer pure compositor-blur glass or want zero capture work.
+- **Clear but readable:** instead of laying a milky tint over the backdrop, each material remaps its brightness into a narrow range and keeps (boosts) its colour. The tone follows what is behind: bright wallpaper gives light glass with dark ink, dark wallpaper gives dark glass with white ink.
+- **Edge optics:** rounded bezel refraction with a little dispersion, a rim lit from the upper left, frost that sharpens towards the edge, and a soft shadow.
+- **Press and focus motion:** the keys swell and light up when pressed; the gamepad cursor is a water droplet that stretches towards the next target, necks, and pulls its tail in ([`surface.rs`](crates/glasskey-ui/src/surface.rs)). Frames are only drawn while something moves.
+- **Real backdrop capture on KDE Plasma/KWin:** once per open, the screen hosting the overlay is captured through `org.kde.KWin.ScreenShot2` (async, off the UI thread; KWin hides the caller's own windows). The picture is not live: what changes behind an open overlay is not reflected.
+- **Automatic fallback:** without capture (GNOME, X11, VMs, gamescope, `GLASSKEY_NO_CAPTURE=1`) the glass is a translucent tint over the compositor's blur. On CPU `tiny-skia` the plain Iced theme is used.
+- Tuning: `GLASS_TONE=light|dark` forces the tone; `GLASS_SLOWMO=8` slows every glass animation down 8×.
 
 ---
 

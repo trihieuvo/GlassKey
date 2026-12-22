@@ -414,13 +414,22 @@ fn resolve_start_mode(connection: &Connection, target: &OutputTarget) -> StartMo
         return StartMode::Active;
     }
 
-    let candidates = bound
+    let candidates: Vec<(WlOutput, Option<String>)> = bound
         .into_iter()
         .map(|(output, slot)| {
             let name = slot.lock().ok().and_then(|s| s.clone());
             (output, name)
         })
         .collect();
+    let names: Vec<Option<String>> = candidates.iter().map(|c| c.1.clone()).collect();
+    if let Some(name) = names.into_iter().flatten().find(|name| match target {
+        OutputTarget::Handheld => is_builtin_panel_name(name),
+        OutputTarget::Connector(wanted) => name == wanted,
+        OutputTarget::Active => false,
+    }) {
+        // The backdrop must be captured from the same screen.
+        crate::backdrop::set_output_name(&name);
+    }
     let (matched, unused) = select_target_output(candidates, target);
 
     for output in unused {

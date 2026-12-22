@@ -17,13 +17,14 @@ use crate::{
     cli::OutputTarget,
     fcitx,
     gamepad::PadAction,
-    glass::{self, GlassScene, GlassShape, Spring},
+    glass::{self, Area, Droplet, GlassScene, GlassShape, Material, Pulse, Spring},
     icons,
     io::{self, IoHandle},
     layer_host,
     message::{DaemonStatus, ImInfo, Message, RenderCaps},
     preview::{PreviewLine, PreviewState},
     repeat::{self, PointerSource, RepeatSource, RepeatState, RepeatTarget},
+    surface::{self, Glass, Group, Mark},
     theme::{self, KeyStyleKind, KeyVisual},
 };
 
@@ -40,10 +41,12 @@ const FONT_BOLD: Font = Font {
     ..Font::DEFAULT
 };
 
-#[derive(Debug, Clone, Copy)]
 pub struct GlassAnim {
     pub layer_swell: Spring,
-    pub focus_pulse: Spring,
+    /// The gamepad cursor.
+    pub drop: Droplet,
+    /// Keys still wobbling from a press.
+    pub pulses: Vec<(Layer, usize, usize, Pulse)>,
     last_tick: Option<Instant>,
 }
 
@@ -51,7 +54,8 @@ impl GlassAnim {
     fn new() -> Self {
         Self {
             layer_swell: Spring::new(1.0, 18.0, 0.42),
-            focus_pulse: Spring::new(1.0, 17.0, 0.42),
+            drop: Droplet::new(),
+            pulses: Vec::new(),
             last_tick: None,
         }
     }
@@ -59,17 +63,23 @@ impl GlassAnim {
     fn trigger_layer_swell(&mut self) {
         self.layer_swell.snap_to(0.0);
         self.layer_swell.set_target(1.0);
-        self.last_tick = Some(Instant::now());
+        self.pulses.clear();
     }
 
-    fn trigger_focus(&mut self) {
-        self.focus_pulse.snap_to(0.15);
-        self.focus_pulse.set_target(1.0);
-        self.last_tick = Some(Instant::now());
+    fn press(&mut self, layer: Layer, row: usize, col: usize) {
+        self.pulses.retain(|p| (p.0, p.1, p.2) != (layer, row, col));
+        self.pulses.push((layer, row, col, Pulse::new()));
+    }
+
+    fn pulse(&self, layer: Layer, row: usize, col: usize) -> Option<&Pulse> {
+        self.pulses
+            .iter()
+            .find(|p| (p.0, p.1, p.2) == (layer, row, col))
+            .map(|p| &p.3)
     }
 
     pub fn is_animating(&self) -> bool {
-        !self.layer_swell.is_settled() || !self.focus_pulse.is_settled()
+        !self.layer_swell.is_settled() || self.drop.is_animating() || !self.pulses.is_empty()
     }
 
     fn step(&mut self, now: Instant) {
@@ -78,9 +88,11 @@ impl GlassAnim {
             .map_or(1.0 / 60.0, |prev| now.saturating_duration_since(prev).as_secs_f32())
             .clamp(0.0, 0.05);
         self.last_tick = Some(now);
-        let a = self.layer_swell.step(dt);
-        let b = self.focus_pulse.step(dt);
-        if !a && !b {
+        let dt = glass::motion_dt(dt);
+        self.layer_swell.step(dt);
+        self.drop.step(dt);
+        self.pulses.retain_mut(|p| p.3.step(dt));
+        if !self.is_animating() {
             self.last_tick = None;
         }
     }
@@ -139,6 +151,7 @@ impl GlassKeyUi {
 }
 
 fn emit_key(ui: &mut GlassKeyUi, row: usize, col: usize, now: Instant) {
+    ui.anim.press(ui.osk.layer(), row, col);
     let events = ui.osk.press_key(row, col, now);
     ui.preview.observe_events(&events);
     if !events.is_empty()
@@ -149,6 +162,7 @@ fn emit_key(ui: &mut GlassKeyUi, row: usize, col: usize, now: Instant) {
 }
 
 fn emit_direct_key(ui: &mut GlassKeyUi, code: u16) {
+    wobble(ui, |kind| matches!(kind, KeyKind::Key(c) if c == code));
     let events = ui.osk.press_direct_key(code);
     ui.preview.observe_events(&events);
     if !events.is_empty()
@@ -158,7 +172,114 @@ fn emit_direct_key(ui: &mut GlassKeyUi, code: u16) {
     }
 }
 
+/// Wobbles the key a gamepad shortcut stands for.
+fn wobble(ui: &mut GlassKeyUi, matches: impl Fn(KeyKind) -> bool) {
+    let layer = ui.osk.layer();
+    let found = rows(layer).iter().enumerate().find_map(|(r, row)| {
+        row.iter().position(|key| matches(key.kind)).map(|c| (r, c))
+    });
+    if let Some((row, col)) = found {
+        ui.anim.press(layer, row, col);
+    }
+}
+
+fn surface_size(ui: &GlassKeyUi) -> (f32, f32) {
+    let w = if ui.render_caps.surface_w > 1.0 {
+        ui.render_caps.surface_w
+    } else {
+        1280.0
+    };
+    let h = if ui.render_caps.surface_h > 1.0 {
+        ui.render_caps.surface_h
+    } else {
+        theme::LAYER_SURFACE_HEIGHT_GPU as f32
+    };
+    (w, h)
+}
+
+fn dock_area(ui: &GlassKeyUi) -> Area {
+    let (w, h) = surface_size(ui);
+    Area::new(
+        theme::SHADOW_PAD_LEFT,
+        theme::SHADOW_PAD_TOP,
+        (w - theme::SHADOW_PAD_LEFT - theme::SHADOW_PAD_RIGHT).max(1.0),
+        (h - theme::SHADOW_PAD_TOP - theme::SHADOW_PAD_BOTTOM).max(1.0),
+    )
+}
+
+fn content_area(ui: &GlassKeyUi) -> Area {
+    let dock = dock_area(ui);
+    let pad = theme::DOCK_PAD;
+    Area::new(
+        dock.x + pad.left,
+        dock.y + pad.top,
+        (dock.w - pad.left - pad.right).max(1.0),
+        (dock.h - pad.top - pad.bottom).max(1.0),
+    )
+}
+
+/// Where Iced lays each key out (150-unit rows), in surface coordinates.
+fn key_areas(ui: &GlassKeyUi) -> Vec<Vec<Area>> {
+    let content = content_area(ui);
+    let top = content.y
+        + theme::PREVIEW_BAR_HEIGHT
+        + theme::SECTION_GAP
+        + theme::TOP_BAR_HEIGHT
+        + theme::SECTION_GAP;
+    let height = (content.y + content.h - top).max(1.0);
+    let layer_rows = rows(ui.osk.layer());
+    let row_count = layer_rows.len() as f32;
+    let row_h = ((height - theme::ROW_GAP * (row_count - 1.0)) / row_count).max(1.0);
+    layer_rows
+        .iter()
+        .enumerate()
+        .map(|(r, key_row)| {
+            let total: f32 = key_row.iter().map(|k| k.width_units as f32).sum();
+            let gaps = theme::KEY_GAP * key_row.len().saturating_sub(1) as f32;
+            let usable = (content.w - gaps).max(1.0);
+            let y = top + r as f32 * (row_h + theme::ROW_GAP);
+            let mut x = content.x;
+            key_row
+                .iter()
+                .map(|key| {
+                    let w = usable * (key.width_units as f32 / total.max(1.0));
+                    let area = Area::new(x, y, w, row_h);
+                    x += w + theme::KEY_GAP;
+                    area
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Points the gamepad droplet at the focused key.
+fn sync_drop(ui: &mut GlassKeyUi) {
+    if !ui.gamepad_focus_visible {
+        ui.anim.drop.clear();
+        return;
+    }
+    let (r, c) = ui.osk.focus();
+    if let Some(area) = key_areas(ui).get(r).and_then(|row| row.get(c)) {
+        ui.anim.drop.retarget(*area);
+    }
+}
+
+/// True once the droplet has all but arrived on this key and turned solid: its
+/// label then takes the droplet's ink.
+fn under_drop(ui: &GlassKeyUi, key: Area) -> bool {
+    ui.anim
+        .drop
+        .frame()
+        .is_some_and(|f| f.solid > 0.45 && f.head.cover_of(key) > 0.5)
+}
+
 fn update(ui: &mut GlassKeyUi, message: Message) -> Task<Message> {
+    let task = apply(ui, message);
+    sync_drop(ui);
+    task
+}
+
+fn apply(ui: &mut GlassKeyUi, message: Message) -> Task<Message> {
     match message {
         Message::KeyPressed(r, c) => {
             ui.gamepad_focus_visible = false;
@@ -238,7 +359,6 @@ fn update(ui: &mut GlassKeyUi, message: Message) -> Task<Message> {
                 PadAction::Nav(dir) => {
                     let (dx, dy) = dir.delta();
                     ui.osk.move_focus(dx, dy);
-                    ui.anim.trigger_focus();
                     ui.repeat.start_nav(dir, now);
                 }
                 PadAction::Accept => {
@@ -261,7 +381,7 @@ fn update(ui: &mut GlassKeyUi, message: Message) -> Task<Message> {
                     ui.repeat.start_direct_key(KEY_SPACE, now);
                 }
                 PadAction::Close => {
-                    return update(ui, Message::CloseRequested);
+                    return apply(ui, Message::CloseRequested);
                 }
                 PadAction::Enter => {
                     ui.repeat.stop();
@@ -269,6 +389,7 @@ fn update(ui: &mut GlassKeyUi, message: Message) -> Task<Message> {
                 }
                 PadAction::Shift => {
                     ui.repeat.stop();
+                    wobble(ui, |kind| matches!(kind, KeyKind::Modifier(Modifier::Shift)));
                     ui.osk.tap_modifier(Modifier::Shift, now);
                 }
                 PadAction::LayerPrev => {
@@ -341,6 +462,7 @@ fn update(ui: &mut GlassKeyUi, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::Backdrop(image) => {
+            glass::adapt_tone(image.mean_luma);
             ui.backdrop = Some(image);
             Task::none()
         }
@@ -383,7 +505,6 @@ fn subscription(ui: &GlassKeyUi) -> iced::Subscription<Message> {
     }
     iced::Subscription::batch(subs)
 }
-
 fn glass_tick_stream() -> impl futures_util::Stream<Item = Instant> + Send + 'static {
     use std::{
         pin::Pin,
@@ -430,7 +551,7 @@ fn global_release_event(
 fn layer_style(_ui: &GlassKeyUi, _theme: &Theme) -> iced::theme::Style {
     iced::theme::Style {
         background_color: Color::TRANSPARENT,
-        text_color: theme::TEXT_PRIMARY,
+        text_color: theme::ink(theme::TEXT_PRIMARY),
     }
 }
 
@@ -446,10 +567,11 @@ fn view(ui: &GlassKeyUi) -> Element<'_, Message> {
     let is_gpu = ui.layer_shell_mode && ui.render_caps.is_gpu;
     let blur_active = is_gpu && ui.render_caps.blur_available;
     let shader_active = is_gpu;
+    surface::set_backdrop(ui.backdrop.clone());
     let scene = build_glass_scene(ui, shader_active);
 
     let preview_bar = preview_bar(ui, shader_active);
-    let top_bar = utility_bar(ui);
+    let top_bar = utility_bar(ui, shader_active);
     let key_grid = key_grid(ui, shader_active);
 
     let inner_content = column![preview_bar, top_bar, key_grid]
@@ -509,284 +631,86 @@ fn view(ui: &GlassKeyUi) -> Element<'_, Message> {
         .padding(outer_pad)
         .style(|_theme| container::Style {
             background: None,
-            text_color: Some(theme::TEXT_PRIMARY),
+            text_color: Some(theme::ink(theme::TEXT_PRIMARY)),
             ..container::Style::default()
         })
         .into()
 }
 
-fn build_glass_scene(ui: &GlassKeyUi, shader_active: bool) -> Arc<GlassScene> {
-    let w = if ui.render_caps.surface_w > 1.0 {
-        ui.render_caps.surface_w
-    } else {
-        1280.0
-    };
-    let h = if ui.render_caps.surface_h > 1.0 {
-        ui.render_caps.surface_h
-    } else {
-        theme::LAYER_SURFACE_HEIGHT_GPU as f32
-    };
-    let has_backdrop = ui.backdrop.is_some();
-    let mut scene = GlassScene::new(w, h);
+fn build_glass_scene(ui: &GlassKeyUi, shader_active: bool) -> GlassScene {
+    let mut scene = GlassScene::new();
     if !shader_active {
-        return Arc::new(scene);
+        return scene;
     }
     scene.backdrop = ui.backdrop.clone();
-    let blur_active = ui.render_caps.blur_available;
+    let tone = glass::tone();
 
-    let dock_x = theme::SHADOW_PAD_LEFT;
-    let dock_y = theme::SHADOW_PAD_TOP;
-    let dock_w = (w - theme::SHADOW_PAD_LEFT - theme::SHADOW_PAD_RIGHT).max(1.0);
-    let dock_h = (h - theme::SHADOW_PAD_TOP - theme::SHADOW_PAD_BOTTOM).max(1.0);
+    scene.push(GlassShape::new(dock_area(ui), theme::RADIUS_DOCK, Material::panel(tone)));
 
-    // Floating obsidian dock: Clear Balanced Liquid Glass v2.1 synced with DeckPanel.
-    let shell_cover = if has_backdrop {
-        0.07
-    } else if blur_active {
-        0.55
-    } else {
-        0.87
-    };
-    let shell = GlassShape::new(dock_x, dock_y, dock_w, dock_h, theme::RADIUS_DOCK)
-        .tint(14.0 / 255.0, 15.0 / 255.0, 17.0 / 255.0, shell_cover)
-        .adaptive_dark(if has_backdrop { 0.48 } else { 0.0 })
-        .refract_ratio(if has_backdrop { 0.10 } else { 0.0 })
-        .dispersion(0.34)
-        .magnify(0.015)
-        .frost(if has_backdrop { 0.0 } else { 0.04 })
-        .blur(if has_backdrop { 0.50 } else { 0.35 }, 1.65)
-        .rim(if has_backdrop { 1.12 } else { 0.80 })
-        .top_refl(0.36)
-        .inner(if blur_active || has_backdrop { 0.12 } else { 0.16 })
-        .caustic(0.085)
-        .saturation(1.22)
-        .edge_clear(0.46)
-        .shadow(0.0, 22.0, 8.0)
-        .light(1.0);
-    scene.push(shell);
+    let content = content_area(ui);
+    scene.push(GlassShape::new(
+        Area::new(content.x, content.y, content.w, theme::PREVIEW_BAR_HEIGHT),
+        theme::RADIUS_PILL,
+        Material::key_quiet(tone),
+    ));
 
-    let pad = theme::DOCK_PAD;
-    let content_x = dock_x + pad.left;
-    let content_y = dock_y + pad.top;
-    let content_w = (dock_w - pad.left - pad.right).max(1.0);
-    let content_h = (dock_h - pad.top - pad.bottom).max(1.0);
-
-    // Live preview strip (clear neutral glass with subtle adaptive darkening on pure white).
-    scene.push(
-        GlassShape::new(
-            content_x,
-            content_y,
-            content_w,
-            theme::PREVIEW_BAR_HEIGHT,
-            theme::RADIUS_PILL,
-        )
-        .tint(
-            if has_backdrop { 0.035 } else { 1.0 },
-            if has_backdrop { 0.038 } else { 1.0 },
-            if has_backdrop { 0.042 } else { 1.0 },
-            if has_backdrop { 0.12 } else { 0.075 },
-        )
-        .adaptive_dark(if has_backdrop { 0.50 } else { 0.0 })
-        .refract_ratio(if has_backdrop { 0.18 } else { 0.0 })
-        .dispersion(0.32)
-        .blur(if has_backdrop { 0.55 } else { 0.30 }, 1.65)
-        .frost(if has_backdrop { 0.0 } else { 0.02 })
-        .rim(0.96)
-        .top_refl(0.32)
-        .inner(0.11)
-        .caustic(0.06)
-        .saturation(1.20)
-        .edge_clear(0.42)
-        .shadow(0.10, 8.0, 2.0),
-    );
-
-    // Responsive key grid: same geometry as the Iced layout (150-unit rows).
-    let grid_x = content_x;
-    let grid_y = content_y
-        + theme::PREVIEW_BAR_HEIGHT
-        + theme::SECTION_GAP
-        + theme::TOP_BAR_HEIGHT
-        + theme::SECTION_GAP;
-    let grid_w = content_w;
-    let grid_h = (content_y + content_h - grid_y).max(1.0);
-    let layer_rows = rows(ui.osk.layer());
-    let row_count = layer_rows.len() as f32;
-    let row_h = ((grid_h - theme::ROW_GAP * (row_count - 1.0)) / row_count).max(1.0);
-
+    let layer = ui.osk.layer();
     let caps_lock = ui.osk.caps_lock();
-    let focus_visible = ui.gamepad_focus_visible;
-    let focus = ui.osk.focus();
-    let focus_pulse = ui.anim.focus_pulse.value.clamp(0.0, 1.15);
     let swell = ui.anim.layer_swell.value.clamp(0.75, 1.08);
-    let center_x = grid_x + grid_w * 0.5;
-    let center_y = grid_y + grid_h * 0.5;
+    let areas = key_areas(ui);
+    let center = content_area(ui).center();
 
-    let mut y = grid_y;
-    for (r_idx, key_row) in layer_rows.iter().enumerate() {
-        let total_units: f32 = key_row.iter().map(|k| k.width_units as f32).sum();
-        let gaps = theme::KEY_GAP * key_row.len().saturating_sub(1) as f32;
-        let usable = (grid_w - gaps).max(1.0);
-        let mut x = grid_x;
-        for (c_idx, key_def) in key_row.iter().enumerate() {
-            let kw = usable * (key_def.width_units as f32 / total_units.max(1.0));
-            let is_focused = focus_visible && focus == (r_idx, c_idx);
-            let dimmed = focus_visible && !is_focused;
-            let (style_kind, _) = key_style_for(ui, key_def, caps_lock);
-
-            // Layer-switch swell scales the grid gently around its center.
-            let sx = center_x + (x - center_x) * swell;
-            let sw = kw * swell;
-            let sy = center_y + (y - center_y) * swell;
-            let sh = row_h * swell;
-
-            // Focus pulse lifts and widens the focused key with a spring.
-            let grow = if is_focused { focus_pulse * 1.8 } else { 0.0 };
-
-            let shape = match style_kind {
-                KeyStyleKind::Alpha => {
-                    let mut s = GlassShape::new(
-                        sx - grow,
-                        sy - grow,
-                        sw + grow * 2.0,
-                        sh + grow * 2.0,
-                        theme::RADIUS_KEY,
-                    )
-                    .tint(
-                        if has_backdrop { 0.065 } else { 1.0 },
-                        if has_backdrop { 0.070 } else { 1.0 },
-                        if has_backdrop { 0.076 } else { 1.0 },
-                        if has_backdrop { 0.08 } else { 0.10 },
-                    )
-                    .adaptive_dark(if has_backdrop { 0.54 } else { 0.0 })
-                    .refract_ratio(if has_backdrop { 0.26 } else { 0.0 })
-                    .dispersion(0.36)
-                    .magnify(0.025)
-                    .frost(if has_backdrop { 0.0 } else { 0.02 })
-                    .blur(if has_backdrop { 0.38 } else { 0.30 }, 1.45)
-                    .rim(1.18)
-                    .top_refl(0.40)
-                    .inner(0.10)
-                    .caustic(0.07)
-                    .saturation(1.24)
-                    .edge_clear(0.48)
-                    .shadow(0.11, 8.0, 2.5)
-                    .light(1.0);
-                    if is_focused {
-                        s = s
-                            .tint(
-                                if has_backdrop { 0.18 } else { 1.0 },
-                                if has_backdrop { 0.185 } else { 1.0 },
-                                if has_backdrop { 0.195 } else { 1.0 },
-                                if has_backdrop { 0.14 } else { 0.26 },
-                            )
-                            .adaptive_dark(if has_backdrop { 0.48 } else { 0.0 })
-                            .dispersion(0.38)
-                            .rim(1.65)
-                            .inner(0.07)
-                            .top_refl(0.50)
-                            .caustic(0.09)
-                            .frost(0.02)
-                            .shadow(0.24, 12.0, 4.0)
-                            .light(1.10);
-                    } else if dimmed {
-                        s = s
-                            .tint(
-                                if has_backdrop { 0.055 } else { 1.0 },
-                                if has_backdrop { 0.058 } else { 1.0 },
-                                if has_backdrop { 0.062 } else { 1.0 },
-                                if has_backdrop { 0.07 } else { 0.055 },
-                            )
-                            .adaptive_dark(if has_backdrop { 0.54 } else { 0.0 })
-                            .rim(0.55)
-                            .inner(0.08)
-                            .shadow(0.05, 6.0, 1.5)
-                            .light(0.86);
-                    }
-                    s
-                }
-                KeyStyleKind::Special => {
-                    let mut s = if is_focused {
-                        GlassShape::new(
-                            sx - grow,
-                            sy - grow,
-                            sw + grow * 2.0,
-                            sh + grow * 2.0,
-                            theme::RADIUS_KEY,
-                        )
-                        .tint(
-                            if has_backdrop { 0.18 } else { 1.0 },
-                            if has_backdrop { 0.185 } else { 1.0 },
-                            if has_backdrop { 0.195 } else { 1.0 },
-                            if has_backdrop { 0.14 } else { 0.26 },
-                        )
-                        .adaptive_dark(if has_backdrop { 0.48 } else { 0.0 })
-                        .refract_ratio(if has_backdrop { 0.26 } else { 0.0 })
-                        .dispersion(0.38)
-                        .blur(if has_backdrop { 0.40 } else { 0.30 }, 1.45)
-                        .frost(if has_backdrop { 0.02 } else { 0.26 })
-                        .rim(1.65)
-                        .top_refl(0.50)
-                        .inner(0.07)
-                        .caustic(0.09)
-                        .saturation(1.22)
-                        .edge_clear(0.46)
-                        .shadow(0.24, 12.0, 4.0)
-                        .light(1.10)
-                    } else {
-                        GlassShape::new(
-                            sx - grow,
-                            sy - grow,
-                            sw + grow * 2.0,
-                            sh + grow * 2.0,
-                            theme::RADIUS_KEY,
-                        )
-                        .tint(0.028, 0.031, 0.036, if has_backdrop { 0.18 } else { 0.30 })
-                        .adaptive_dark(if has_backdrop { 0.46 } else { 0.0 })
-                        .refract_ratio(if has_backdrop { 0.22 } else { 0.0 })
-                        .dispersion(0.32)
-                        .blur(if has_backdrop { 0.50 } else { 0.30 }, 1.55)
-                        .frost(if has_backdrop { 0.01 } else { 0.16 })
-                        .rim(0.84)
-                        .top_refl(0.30)
-                        .inner(0.18)
-                        .caustic(0.06)
-                        .saturation(1.20)
-                        .edge_clear(0.42)
-                        .shadow(0.14, 8.0, 2.5)
-                        .light(if dimmed { 0.86 } else { 1.0 })
-                    };
-                    if dimmed {
-                        s = s.cover(if has_backdrop { 0.20 } else { 0.36 }).rim(0.42).inner(0.16);
-                    }
-                    s
-                }
-                KeyStyleKind::ActiveCrystal => GlassShape::new(
-                    sx - grow,
-                    sy - grow,
-                    sw + grow * 2.0,
-                    sh + grow * 2.0,
-                    theme::RADIUS_KEY,
-                )
-                .tint(246.0 / 255.0, 249.0 / 255.0, 254.0 / 255.0, 0.93)
-                .refract_ratio(if has_backdrop { 0.07 } else { 0.0 })
-                .dispersion(0.14)
-                .frost(0.93)
-                .rim(0.68 + if is_focused { focus_pulse * 0.45 } else { 0.0 })
-                .top_refl(0.36)
-                .inner(0.09)
-                .caustic(0.04)
-                .saturation(1.02)
-                .edge_clear(0.10)
-                .shadow(0.22, 10.0, 4.0)
-                .light(1.0),
+    for (r_idx, (key_row, row_areas)) in rows(layer).iter().zip(&areas).enumerate() {
+        for (c_idx, (key_def, area)) in key_row.iter().zip(row_areas).enumerate() {
+            // Layer switches swell the grid gently around its centre.
+            let mut area = Area::new(
+                center.0 + (area.x - center.0) * swell,
+                center.1 + (area.y - center.1) * swell,
+                area.w * swell,
+                area.h * swell,
+            );
+            let material = match key_style_for(ui, key_def, caps_lock).0 {
+                KeyStyleKind::Alpha => Material::key(tone),
+                KeyStyleKind::Special => Material::key_quiet(tone),
+                KeyStyleKind::ActiveCrystal => Material::crystal(tone),
             };
+            let pulse = ui.anim.pulse(layer, r_idx, c_idx);
+            let light = pulse.map(|p| {
+                let (cx, cy) = area.center();
+                let (dx, dy) = p.grow();
+                area = area.grow(dx, dy);
+                (cx, cy, p.light())
+            });
+            let mut shape = GlassShape::new(area, theme::RADIUS_KEY, material);
+            if let Some((x, y, strength)) = light {
+                shape = shape.light(x, y, strength);
+            }
             scene.push(shape);
-            x += kw + theme::KEY_GAP;
         }
-        y += row_h + theme::ROW_GAP;
     }
 
-    Arc::new(scene)
+    // The gamepad cursor, over the keys: a clear lens in flight, crystal at rest.
+    if let Some(frame) = ui.anim.drop.frame() {
+        let material = Material::lens(tone).lerp(Material::crystal(tone), frame.solid);
+        let mut head = frame.head.grow(1.5, 1.5);
+        let (r, c) = ui.osk.focus();
+        let mut light = None;
+        if let Some(p) = ui.anim.pulse(layer, r, c) {
+            let (cx, cy) = head.center();
+            let (dx, dy) = p.grow();
+            head = head.grow(dx, dy);
+            light = Some((cx, cy, p.light()));
+        }
+        let round = head.w.min(head.h) * 0.5;
+        let radius = round + (theme::RADIUS_KEY + 1.0 - round) * frame.solid;
+        let mut shape = GlassShape::new(head, radius, material).tail(frame.tail);
+        if let Some((x, y, strength)) = light {
+            shape = shape.light(x, y, strength);
+        }
+        scene.push(shape);
+    }
+
+    scene
 }
 
 fn preview_bar(ui: &GlassKeyUi, shader_active: bool) -> Element<'_, Message> {
@@ -795,7 +719,7 @@ fn preview_bar(ui: &GlassKeyUi, shader_active: bool) -> Element<'_, Message> {
         text("Gõ để xem trước…")
             .size(15.0)
             .font(FONT_MEDIUM)
-            .color(theme::TEXT_MUTED)
+            .color(theme::ink(theme::TEXT_MUTED))
             .into()
     } else {
         preview_rich_line(line)
@@ -825,7 +749,7 @@ fn preview_rich_line<'a>(line: PreviewLine) -> Element<'a, Message> {
             span(line.before)
                 .size(15.0)
                 .font(FONT_MEDIUM)
-                .color(theme::TEXT_PRIMARY),
+                .color(theme::ink(theme::TEXT_PRIMARY)),
         );
     }
     if !line.preedit.is_empty() {
@@ -833,7 +757,7 @@ fn preview_rich_line<'a>(line: PreviewLine) -> Element<'a, Message> {
             span(line.preedit)
                 .size(15.0)
                 .font(FONT_SEMIBOLD)
-                .color(theme::CRYSTAL_HOVER)
+                .color(theme::ink(theme::CRYSTAL_HOVER))
                 .underline(true),
         );
     }
@@ -841,14 +765,14 @@ fn preview_rich_line<'a>(line: PreviewLine) -> Element<'a, Message> {
         span("▏")
             .size(15.0)
             .font(FONT_MEDIUM)
-            .color(theme::TEXT_PRIMARY),
+            .color(theme::ink(theme::TEXT_PRIMARY)),
     );
     if !line.after.is_empty() {
         spans.push(
             span(line.after)
                 .size(15.0)
                 .font(FONT_MEDIUM)
-                .color(theme::TEXT_SECONDARY),
+                .color(theme::ink(theme::TEXT_SECONDARY)),
         );
     }
     let content = rich_text(spans)
@@ -863,28 +787,42 @@ fn preview_rich_line<'a>(line: PreviewLine) -> Element<'a, Message> {
         .into()
 }
 
-fn utility_bar(ui: &GlassKeyUi) -> Element<'_, Message> {
+/// Puts a pressable glass pill under a toolbar button.
+fn glass_button<'a>(
+    button: impl Into<Element<'a, Message>>,
+    shader_active: bool,
+) -> Element<'a, Message> {
+    if !shader_active {
+        return button.into();
+    }
+    Glass::new(button, theme::RADIUS_PILL)
+        .material(Material::card(glass::tone()))
+        .pressable(true)
+        .into()
+}
+
+fn utility_bar(ui: &GlassKeyUi, shader_active: bool) -> Element<'_, Message> {
     // Left slot: subtle GlassKey brand + Fcitx5 IM switcher + compact offline/preview banner
     let brand = text("GlassKey")
         .size(12.0)
         .font(FONT_SEMIBOLD)
-        .color(theme::TEXT_MUTED);
+        .color(theme::ink(theme::TEXT_MUTED));
 
     let mut left = row![brand].spacing(6.0).align_y(Alignment::Center);
 
     if let Some(im) = ui.im.as_ref() {
         let im_btn = button(
             row![
-                icons::globe_icon(13.5, theme::TEXT_SECONDARY),
+                icons::globe_icon(13.5, theme::ink(theme::TEXT_SECONDARY)),
                 text(&im.label).size(12.0).font(FONT_MEDIUM),
             ]
             .spacing(5.0)
             .align_y(Alignment::Center),
         )
         .padding([6.0, 11.0])
-        .style(theme::utility_pill_style(false))
+        .style(theme::utility_pill_style(false, shader_active))
         .on_press(Message::CycleInputMethod);
-        left = left.push(im_btn);
+        left = left.push(glass_button(im_btn, shader_active));
     }
 
     match &ui.daemon_status {
@@ -905,19 +843,41 @@ fn utility_bar(ui: &GlassKeyUi) -> Element<'_, Message> {
 
     // Center slot: LB | [ ABC | SYM & Fn ] | RB
     let layer = ui.osk.layer();
-    let abc_btn = button(text("ABC").size(12.0).font(FONT_SEMIBOLD))
-        .padding([6.0, 14.0])
-        .style(theme::segment_button_style(layer == Layer::Main))
-        .on_press(Message::SwitchLayer(Layer::Main));
-
-    let sym_btn = button(text("SYM & Fn").size(12.0).font(FONT_SEMIBOLD))
-        .padding([6.0, 14.0])
-        .style(theme::segment_button_style(layer == Layer::SymFn))
-        .on_press(Message::SwitchLayer(Layer::SymFn));
-
-    let track = container(row![abc_btn, sym_btn].spacing(3.0).align_y(Alignment::Center))
-        .padding(3.0)
-        .style(theme::segmented_track_style);
+    let tone = glass::tone();
+    let segment = |label: &'static str, target: Layer| -> Element<'_, Message> {
+        let selected = layer == target;
+        let btn = button(text(label).size(12.0).font(FONT_SEMIBOLD))
+            .padding([6.0, 14.0])
+            .style(theme::segment_button_style(selected, shader_active))
+            .on_press(Message::SwitchLayer(target));
+        if shader_active {
+            Glass::new(btn, theme::RADIUS_PILL)
+                .mark(Mark::Selected, selected)
+                .into()
+        } else {
+            btn.into()
+        }
+    };
+    let segments = row![segment("ABC", Layer::Main), segment("SYM & Fn", Layer::SymFn)]
+        .spacing(3.0)
+        .align_y(Alignment::Center);
+    let track: Element<'_, Message> = if shader_active {
+        let droplet = Group::new(
+            segments,
+            Mark::Selected,
+            layer as u64,
+            Material::selected(tone),
+            Material::lens(tone),
+        );
+        Glass::new(container(droplet).padding(3.0), theme::RADIUS_TRACK)
+            .material(Material::key_quiet(tone))
+            .into()
+    } else {
+        container(segments)
+            .padding(3.0)
+            .style(theme::segmented_track_style)
+            .into()
+    };
 
     let switcher = row![pad_badge_pill("LB", false), track, pad_badge_pill("RB", false)]
         .spacing(6.0)
@@ -955,13 +915,13 @@ fn utility_bar(ui: &GlassKeyUi) -> Element<'_, Message> {
         right = right.push(legend);
     }
 
-    let close_btn = button(icons::close_icon(14.5, theme::TEXT_SECONDARY))
+    let close_btn = button(icons::close_icon(14.5, theme::ink(theme::TEXT_SECONDARY)))
         .width(Length::Fixed(34.0))
         .height(Length::Fixed(32.0))
         .padding(0.0)
-        .style(theme::utility_pill_style(true))
+        .style(theme::utility_pill_style(true, shader_active))
         .on_press(Message::CloseRequested);
-    right = right.push(close_btn);
+    right = right.push(glass_button(close_btn, shader_active));
 
     let left_wrap = container(left)
         .width(Length::FillPortion(1))
@@ -996,7 +956,7 @@ fn legend_chip<'a>(badge: &'a str, label: &'a str) -> Element<'a, Message> {
         text(label)
             .size(11.0)
             .font(FONT_MEDIUM)
-            .color(theme::TEXT_SECONDARY),
+            .color(theme::ink(theme::TEXT_SECONDARY)),
     ]
     .spacing(3.5)
     .align_y(Alignment::Center)
@@ -1080,26 +1040,33 @@ fn keycap_widget<'a>(
     let (style_kind, indicator_solid) = key_style_for(ui, key, caps_lock);
 
     let is_focused = ui.gamepad_focus_visible && ui.osk.focus() == (row_idx, col_idx);
-    let dimmed = ui.gamepad_focus_visible && !is_focused;
     let is_gpu = ui.layer_shell_mode && ui.render_caps.is_gpu;
+    // The glass shader marks focus with the droplet alone; the CPU path dims the rest.
+    let dimmed = !shader_active && ui.gamepad_focus_visible && !is_focused;
+    let on_drop = shader_active
+        && key_areas(ui)
+            .get(row_idx)
+            .and_then(|row| row.get(col_idx))
+            .is_some_and(|area| under_drop(ui, *area));
     let visual = KeyVisual::new(style_kind, is_focused, dimmed, is_gpu)
         .with_shader_bg(shader_active);
 
     let active_crystal = style_kind == KeyStyleKind::ActiveCrystal;
-    let primary_color = if active_crystal {
-        theme::ON_CRYSTAL
+    let solid_ink = active_crystal || on_drop;
+    let primary_color = if solid_ink {
+        theme::on_crystal()
     } else if is_focused {
-        theme::TEXT_PRIMARY
+        theme::ink(theme::TEXT_PRIMARY)
     } else if style_kind == KeyStyleKind::Special {
         if dimmed {
-            theme::TEXT_DIM_SECONDARY
+            theme::ink(theme::TEXT_DIM_SECONDARY)
         } else {
-            theme::TEXT_SECONDARY
+            theme::ink(theme::TEXT_SECONDARY)
         }
     } else if dimmed {
-        theme::TEXT_DIM_PRIMARY
+        theme::ink(theme::TEXT_DIM_PRIMARY)
     } else {
-        theme::TEXT_PRIMARY
+        theme::ink(theme::TEXT_PRIMARY)
     };
 
     let (primary_label, hint_label) = format_key_labels(key, shift_active, caps_lock);
@@ -1141,7 +1108,7 @@ fn keycap_widget<'a>(
     };
 
     let base_content: Element<'a, Message> = if let Some(solid) = indicator_solid {
-        let dot = container(icons::modifier_dot(solid, theme::ON_CRYSTAL))
+        let dot = container(icons::modifier_dot(solid, theme::on_crystal()))
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(Padding {
@@ -1158,7 +1125,11 @@ fn keycap_widget<'a>(
             text(hint)
                 .size(11.5)
                 .font(FONT_MEDIUM)
-                .color(theme::TEXT_HINT),
+                .color(if solid_ink {
+                    theme::on_crystal()
+                } else {
+                    theme::ink(theme::TEXT_HINT)
+                }),
         )
         .width(Length::Fill)
         .height(Length::Fill)
@@ -1176,7 +1147,7 @@ fn keycap_widget<'a>(
     };
 
     let content: Element<'a, Message> = if let Some(badge) = shortcut_badge_for_key(key.id) {
-        let pad_pill = container(pad_badge_pill(badge, active_crystal))
+        let pad_pill = container(pad_badge_pill(badge, solid_ink))
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(Padding {

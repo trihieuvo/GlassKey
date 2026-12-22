@@ -12,6 +12,7 @@ mod preview;
 mod preview_bridge;
 mod repeat;
 mod single;
+mod surface;
 mod theme;
 mod ui;
 

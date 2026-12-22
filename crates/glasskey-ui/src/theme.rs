@@ -125,8 +125,6 @@ pub const KEY_FOCUS_GLOW_GPU: Shadow = Shadow {
 pub const PAD_BADGE_BG: Color = rgba(255, 255, 255, 0.11);
 pub const PAD_BADGE_BORDER: Color = rgba(255, 255, 255, 0.24);
 pub const PAD_BADGE_TEXT: Color = rgba(238, 238, 238, 0.88);
-pub const PAD_BADGE_ON_CRYSTAL_BG: Color = rgba(12, 15, 22, 0.14);
-pub const PAD_BADGE_ON_CRYSTAL_BORDER: Color = rgba(12, 15, 22, 0.30);
 pub const RADIUS_BADGE: f32 = 4.0;
 
 // Recessed tracks & utility pills
@@ -186,6 +184,39 @@ pub const fn dock_shadow(is_gpu: bool) -> Shadow {
 }
 
 // ---------------------------------------------------------------------------
+// Tone adaptation
+// ---------------------------------------------------------------------------
+
+/// The palette above is written for dark glass. Over a bright backdrop the
+/// glass turns light, so white ink and overlays become dark ones.
+pub fn ink(c: Color) -> Color {
+    match crate::glass::tone() {
+        crate::glass::Tone::Dark => c,
+        crate::glass::Tone::Light => on_light(c),
+    }
+}
+
+fn on_light(c: Color) -> Color {
+    let (max, min) = (c.r.max(c.g).max(c.b), c.r.min(c.g).min(c.b));
+    if max - min > 0.15 {
+        // A status colour: same hue, deep enough to read on pale glass.
+        Color::from_rgba(c.r * 0.55, c.g * 0.55, c.b * 0.55, c.a)
+    } else if max > 0.5 {
+        Color::from_rgba(0.05, 0.06, 0.08, c.a)
+    } else {
+        Color::from_rgba(c.r, c.g, c.b, c.a * 0.25)
+    }
+}
+
+/// Ink on a solid crystal surface: the opposite of the current tone's.
+pub fn on_crystal() -> Color {
+    match crate::glass::tone() {
+        crate::glass::Tone::Dark => ON_CRYSTAL,
+        crate::glass::Tone::Light => TEXT_PRIMARY,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Gradients
 // ---------------------------------------------------------------------------
 
@@ -237,28 +268,28 @@ pub fn focus_key_bg() -> Background {
     linear(180.0, &[(0.0, KEY_FOCUS_TOP), (1.0, KEY_FOCUS_BOT)])
 }
 
-pub fn pad_badge_style(on_crystal: bool) -> impl Fn(&Theme) -> container::Style {
+pub fn pad_badge_style(solid: bool) -> impl Fn(&Theme) -> container::Style {
     move |_theme| {
-        if on_crystal {
+        if solid {
             container::Style {
-                background: Some(PAD_BADGE_ON_CRYSTAL_BG.into()),
+                background: Some(Color { a: 0.14, ..on_crystal() }.into()),
                 border: Border {
-                    color: PAD_BADGE_ON_CRYSTAL_BORDER,
+                    color: Color { a: 0.30, ..on_crystal() },
                     width: 1.0,
                     radius: RADIUS_BADGE.into(),
                 },
-                text_color: Some(ON_CRYSTAL),
+                text_color: Some(on_crystal()),
                 ..container::Style::default()
             }
         } else {
             container::Style {
-                background: Some(PAD_BADGE_BG.into()),
+                background: Some(ink(PAD_BADGE_BG).into()),
                 border: Border {
-                    color: PAD_BADGE_BORDER,
+                    color: ink(PAD_BADGE_BORDER),
                     width: 1.0,
                     radius: RADIUS_BADGE.into(),
                 },
-                text_color: Some(PAD_BADGE_TEXT),
+                text_color: Some(ink(PAD_BADGE_TEXT)),
                 ..container::Style::default()
             }
         }
@@ -297,7 +328,7 @@ pub fn dock_inner_style(blur_active: bool) -> impl Fn(&Theme) -> container::Styl
             width: 0.0,
             radius: RADIUS_DOCK.into(),
         },
-        text_color: Some(TEXT_PRIMARY),
+        text_color: Some(ink(TEXT_PRIMARY)),
         ..container::Style::default()
     }
 }
@@ -311,7 +342,7 @@ pub fn dock_inner_shader_style(_theme: &Theme) -> container::Style {
             width: 0.0,
             radius: RADIUS_DOCK.into(),
         },
-        text_color: Some(TEXT_PRIMARY),
+        text_color: Some(ink(TEXT_PRIMARY)),
         ..container::Style::default()
     }
 }
@@ -325,29 +356,29 @@ pub fn preview_bar_shader_style(_theme: &Theme) -> container::Style {
             width: 0.0,
             radius: RADIUS_PILL.into(),
         },
-        text_color: Some(TEXT_PRIMARY),
+        text_color: Some(ink(TEXT_PRIMARY)),
         ..container::Style::default()
     }
 }
 
 pub fn preview_bar_style(_theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(Background::Color(rgba(255, 255, 255, 0.065))),
+        background: Some(Background::Color(ink(rgba(255, 255, 255, 0.065)))),
         border: Border {
-            color: rgba(255, 255, 255, 0.14),
+            color: ink(rgba(255, 255, 255, 0.14)),
             width: 1.0,
             radius: RADIUS_PILL.into(),
         },
-        text_color: Some(TEXT_PRIMARY),
+        text_color: Some(ink(TEXT_PRIMARY)),
         ..container::Style::default()
     }
 }
 
 pub fn segmented_track_style(_theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(TRACK_BG.into()),
+        background: Some(ink(TRACK_BG).into()),
         border: Border {
-            color: RIM_TRACK,
+            color: ink(RIM_TRACK),
             width: 1.0,
             radius: RADIUS_TRACK.into(),
         },
@@ -361,16 +392,16 @@ pub fn mod_badge_style(locked: bool) -> impl Fn(&Theme) -> container::Style {
             if locked {
                 CRYSTAL_ACTIVE
             } else {
-                rgba(255, 255, 255, 0.20)
+                ink(rgba(255, 255, 255, 0.20))
             }
             .into(),
         ),
         border: Border {
-            color: if locked { RIM_CRYSTAL } else { RIM_LENS },
+            color: if locked { RIM_CRYSTAL } else { ink(RIM_LENS) },
             width: 1.0,
             radius: RADIUS_FULL.into(),
         },
-        text_color: Some(if locked { ON_CRYSTAL } else { TEXT_PRIMARY }),
+        text_color: Some(if locked { ON_CRYSTAL } else { ink(TEXT_PRIMARY) }),
         ..container::Style::default()
     }
 }
@@ -379,24 +410,24 @@ pub fn status_banner_style(is_preview: bool) -> impl Fn(&Theme) -> container::St
     move |_theme| {
         if is_preview {
             container::Style {
-                background: Some(rgba(255, 255, 255, 0.07).into()),
+                background: Some(ink(rgba(255, 255, 255, 0.07)).into()),
                 border: Border {
-                    color: rgba(255, 255, 255, 0.14),
+                    color: ink(rgba(255, 255, 255, 0.14)),
                     width: 1.0,
                     radius: RADIUS_BANNER.into(),
                 },
-                text_color: Some(TEXT_SECONDARY),
+                text_color: Some(ink(TEXT_SECONDARY)),
                 ..container::Style::default()
             }
         } else {
             container::Style {
-                background: Some(WARN_BG.into()),
+                background: Some(ink(WARN_BG).into()),
                 border: Border {
-                    color: WARN_BORDER,
+                    color: ink(WARN_BORDER),
                     width: 1.0,
                     radius: RADIUS_BANNER.into(),
                 },
-                text_color: Some(WARN_TEXT),
+                text_color: Some(ink(WARN_TEXT)),
                 ..container::Style::default()
             }
         }
@@ -447,31 +478,22 @@ pub fn key_button_style(visual: KeyVisual) -> impl Fn(&Theme, button::Status) ->
         let pressed = matches!(status, button::Status::Pressed);
 
         if visual.shader_bg {
-            // Background glass is drawn by the optical shader; keep only
-            // interaction feedback overlays and accessible text colours.
-            let text_color = match (visual.kind, visual.focused, visual.dimmed, hovered || pressed) {
-                (KeyStyleKind::ActiveCrystal, _, _, _) => ON_CRYSTAL,
-                (_, true, _, _) => TEXT_PRIMARY,
-                (KeyStyleKind::Special, false, true, false) => TEXT_DIM_SECONDARY,
-                (KeyStyleKind::Special, false, _, _) => TEXT_SECONDARY,
-                (_, false, true, false) => TEXT_DIM_PRIMARY,
-                _ => TEXT_PRIMARY,
+            // Glass, focus and press are all painted by the shader; a hover
+            // wash is the only thing left to Iced.
+            let text_color = match (visual.kind, visual.focused) {
+                (KeyStyleKind::ActiveCrystal, _) => on_crystal(),
+                (KeyStyleKind::Special, false) => ink(TEXT_SECONDARY),
+                _ => ink(TEXT_PRIMARY),
             };
-            let (overlay, border_width, border_color) = if pressed {
-                (Background::Color(rgba(255, 255, 255, 0.12)), 0.0, Color::TRANSPARENT)
-            } else if hovered {
-                (Background::Color(rgba(255, 255, 255, 0.055)), 0.0, Color::TRANSPARENT)
+            let wash = if hovered && !pressed {
+                ink(rgba(255, 255, 255, 0.07))
             } else {
-                (Background::Color(Color::TRANSPARENT), 0.0, Color::TRANSPARENT)
+                Color::TRANSPARENT
             };
             return button::Style {
-                background: Some(overlay),
+                background: Some(wash.into()),
                 text_color,
-                border: Border {
-                    color: border_color,
-                    width: border_width,
-                    radius: RADIUS_KEY.into(),
-                },
+                border: border::rounded(RADIUS_KEY),
                 shadow: Shadow::default(),
                 snap: true,
             };
@@ -493,7 +515,7 @@ pub fn key_button_style(visual: KeyVisual) -> impl Fn(&Theme, button::Status) ->
                     } else {
                         focus_key_bg()
                     };
-                    (bg, RIM_KEY_FOCUS, TEXT_PRIMARY)
+                    (bg, RIM_KEY_FOCUS, ink(TEXT_PRIMARY))
                 }
             };
             let shadow = if visual.is_gpu {
@@ -526,7 +548,7 @@ pub fn key_button_style(visual: KeyVisual) -> impl Fn(&Theme, button::Status) ->
                     alpha_key_bg(false)
                 };
                 let rim = if pressed {
-                    RIM_LENS
+                    ink(RIM_LENS)
                 } else if hovered {
                     RIM_KEY_ALPHA_HOVER
                 } else if visual.dimmed {
@@ -535,9 +557,9 @@ pub fn key_button_style(visual: KeyVisual) -> impl Fn(&Theme, button::Status) ->
                     RIM_KEY_ALPHA
                 };
                 let fg = if visual.dimmed && !hovered && !pressed {
-                    TEXT_DIM_PRIMARY
+                    ink(TEXT_DIM_PRIMARY)
                 } else {
-                    TEXT_PRIMARY
+                    ink(TEXT_PRIMARY)
                 };
                 (bg, rim, fg)
             }
@@ -552,20 +574,20 @@ pub fn key_button_style(visual: KeyVisual) -> impl Fn(&Theme, button::Status) ->
                     Background::Color(KEY_SPECIAL_BG)
                 };
                 let rim = if pressed {
-                    RIM_LENS
+                    ink(RIM_LENS)
                 } else if hovered {
-                    RIM_KEY_SPECIAL_HOVER
+                    ink(RIM_KEY_SPECIAL_HOVER)
                 } else if visual.dimmed {
                     RIM_KEY_SPECIAL_DIM
                 } else {
                     RIM_KEY_SPECIAL
                 };
                 let fg = if hovered || pressed {
-                    TEXT_PRIMARY
+                    ink(TEXT_PRIMARY)
                 } else if visual.dimmed {
-                    TEXT_DIM_SECONDARY
+                    ink(TEXT_DIM_SECONDARY)
                 } else {
-                    TEXT_SECONDARY
+                    ink(TEXT_SECONDARY)
                 };
                 (bg, rim, fg)
             }
@@ -595,37 +617,56 @@ pub fn key_button_style(visual: KeyVisual) -> impl Fn(&Theme, button::Status) ->
     }
 }
 
-pub fn segment_button_style(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+/// A button whose glass is painted underneath it.
+fn glass_text(color: Color, wash: Color) -> button::Style {
+    button::Style {
+        background: Some(wash.into()),
+        text_color: color,
+        border: border::rounded(RADIUS_PILL),
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+pub fn segment_button_style(
+    selected: bool,
+    shader: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme, status| {
+        if shader {
+            let hovered = matches!(status, button::Status::Hovered);
+            let color = if selected || hovered { TEXT_PRIMARY } else { TEXT_SECONDARY };
+            return glass_text(ink(color), Color::TRANSPARENT);
+        }
         let hovered = matches!(status, button::Status::Hovered);
         let pressed = matches!(status, button::Status::Pressed);
         let (bg, border_color, border_width, text_color) = if selected {
             let bg = if pressed {
-                Background::Color(rgba(255, 255, 255, 0.16))
+                Background::Color(ink(rgba(255, 255, 255, 0.16)))
             } else {
                 glass_lens_bg(hovered)
             };
-            (bg, RIM_LENS, 1.0, TEXT_PRIMARY)
+            (bg, ink(RIM_LENS), 1.0, ink(TEXT_PRIMARY))
         } else if pressed {
             (
-                Background::Color(GLASS_PILL_PRESSED),
+                Background::Color(ink(GLASS_PILL_PRESSED)),
                 Color::TRANSPARENT,
                 0.0,
-                TEXT_PRIMARY,
+                ink(TEXT_PRIMARY),
             )
         } else if hovered {
             (
-                Background::Color(rgba(255, 255, 255, 0.08)),
-                rgba(255, 255, 255, 0.14),
+                Background::Color(ink(rgba(255, 255, 255, 0.08))),
+                ink(rgba(255, 255, 255, 0.14)),
                 1.0,
-                TEXT_PRIMARY,
+                ink(TEXT_PRIMARY),
             )
         } else {
             (
                 Background::Color(Color::TRANSPARENT),
                 Color::TRANSPARENT,
                 0.0,
-                TEXT_MUTED,
+                ink(TEXT_MUTED),
             )
         };
 
@@ -643,35 +684,44 @@ pub fn segment_button_style(selected: bool) -> impl Fn(&Theme, button::Status) -
     }
 }
 
-pub fn utility_pill_style(danger_hover: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+pub fn utility_pill_style(
+    danger_hover: bool,
+    shader: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme, status| {
+        if shader {
+            let hovered = matches!(status, button::Status::Hovered);
+            let color = if hovered { TEXT_PRIMARY } else { TEXT_SECONDARY };
+            let wash = if hovered { rgba(255, 255, 255, 0.07) } else { Color::TRANSPARENT };
+            return glass_text(ink(color), ink(wash));
+        }
         let hovered = matches!(status, button::Status::Hovered);
         let pressed = matches!(status, button::Status::Pressed);
 
         let (bg, border_color, text_color) = if danger_hover && (hovered || pressed) {
             (
                 if pressed {
-                    rgba(255, 255, 255, 0.16)
+                    ink(rgba(255, 255, 255, 0.16))
                 } else {
-                    DANGER_SOFT_HOVER
+                    ink(DANGER_SOFT_HOVER)
                 },
-                DANGER_BORDER,
-                DANGER_TEXT,
+                ink(DANGER_BORDER),
+                ink(DANGER_TEXT),
             )
         } else {
             (
                 if pressed {
-                    GLASS_PILL_PRESSED
+                    ink(GLASS_PILL_PRESSED)
                 } else if hovered {
-                    GLASS_PILL_HOVER
+                    ink(GLASS_PILL_HOVER)
                 } else {
-                    GLASS_PILL
+                    ink(GLASS_PILL)
                 },
-                if hovered { RIM_KEY_SPECIAL_HOVER } else { RIM_PILL },
+                if hovered { ink(RIM_KEY_SPECIAL_HOVER) } else { ink(RIM_PILL) },
                 if hovered {
-                    TEXT_PRIMARY
+                    ink(TEXT_PRIMARY)
                 } else {
-                    TEXT_SECONDARY
+                    ink(TEXT_SECONDARY)
                 },
             )
         };
