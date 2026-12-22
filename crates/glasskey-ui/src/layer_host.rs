@@ -12,7 +12,7 @@ use std::{
     collections::HashSet,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     task::{Context as TaskContext, Poll},
@@ -73,10 +73,32 @@ pub struct DockRegions {
     pub pad_bottom: i32,
     pub pad_left: i32,
     pub is_gpu: bool,
+    /// How far the dock is shifted down while it slides in or out.
+    pub offset_y: i32,
+    /// Ask the compositor to blur behind the dock.
+    pub blur: bool,
+}
+
+/// What the UI tells the host about the frame it is about to draw.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrameHints {
+    /// Something moves: send `AnimTick` before every frame and keep drawing.
+    pub animating: bool,
+    pub offset_y: i32,
+    pub blur: bool,
 }
 
 impl DockRegions {
     pub fn for_backend(is_gpu: bool) -> Self {
+        let still = Self {
+            pad_top: 0,
+            pad_right: 0,
+            pad_bottom: 0,
+            pad_left: 0,
+            is_gpu: false,
+            offset_y: 0,
+            blur: false,
+        };
         if is_gpu {
             Self {
                 pad_top: theme::SHADOW_PAD_TOP as i32,
@@ -84,22 +106,17 @@ impl DockRegions {
                 pad_bottom: theme::SHADOW_PAD_BOTTOM as i32,
                 pad_left: theme::SHADOW_PAD_LEFT as i32,
                 is_gpu: true,
+                ..still
             }
         } else {
-            Self {
-                pad_top: 0,
-                pad_right: 0,
-                pad_bottom: 0,
-                pad_left: 0,
-                is_gpu: false,
-            }
+            still
         }
     }
 
     pub fn dock_rect(self, surface_w: u32, surface_h: u32) -> RoundedRect {
         RoundedRect {
             x: self.pad_left,
-            y: self.pad_top,
+            y: self.pad_top + self.offset_y,
             w: (surface_w as i32 - self.pad_left - self.pad_right).max(0),
             h: (surface_h as i32 - self.pad_top - self.pad_bottom).max(0),
             r: theme::RADIUS_DOCK as i32,
@@ -531,7 +548,7 @@ impl WaylandEffects {
         surface_h: u32,
         regions: DockRegions,
     ) {
-        let blur_on = self.blur_available() && regions.is_gpu;
+        let blur_on = self.blur_available() && regions.is_gpu && regions.blur;
         let key = (surface_w, surface_h, regions, blur_on);
         if self.last_region_key == Some(key) {
             return;
@@ -641,6 +658,7 @@ type LayerRenderer = iced_renderer::Renderer;
 type LayerCompositor = <LayerRenderer as iced_graphics::compositor::Default>::Compositor;
 
 pub struct HostConfig<S, U, V, Sub, Style> {
+    pub hints: fn(&S) -> FrameHints,
     pub namespace: &'static str,
     pub output: OutputTarget,
     pub boot: fn() -> S,
@@ -651,6 +669,8 @@ pub struct HostConfig<S, U, V, Sub, Style> {
 }
 
 struct BridgeProgram<S, U, V, Sub, Style> {
+    hints: fn(&S) -> FrameHints,
+    last_hints: Arc<Mutex<FrameHints>>,
     boot: fn() -> S,
     update: U,
     view: V,
@@ -677,7 +697,11 @@ where
     }
 
     fn boot(&self) -> (Self::State, iced::Task<Self::Message>) {
-        ((self.boot)(), iced::Task::none())
+        let state = (self.boot)();
+        if let Ok(mut slot) = self.last_hints.lock() {
+            *slot = (self.hints)(&state);
+        }
+        (state, iced::Task::none())
     }
 
     fn settings(&self) -> iced_core::Settings {
@@ -693,7 +717,11 @@ where
         state: &mut Self::State,
         message: Self::Message,
     ) -> iced::Task<Self::Message> {
-        (self.update)(state, message)
+        let task = (self.update)(state, message);
+        if let Ok(mut slot) = self.last_hints.lock() {
+            *slot = (self.hints)(state);
+        }
+        task
     }
 
     fn view<'a>(
@@ -751,12 +779,17 @@ where
     configured_layout_for_gpu: bool,
     last_reported_size: Option<(u32, u32)>,
     init_failed: bool,
+    last_hints: Arc<Mutex<FrameHints>>,
 }
 
 impl<P> HostContext<P>
 where
     P: IcedProgram<Message = Message, Renderer = LayerRenderer, Theme = iced::Theme> + 'static,
 {
+    fn hints(&self) -> FrameHints {
+        self.last_hints.lock().map(|slot| *slot).unwrap_or_default()
+    }
+
     fn sync_viewport(&mut self, width: u32, height: u32, scale: f64, wl_surface: &WlSurface) {
         self.window_size = Size::new(width, height);
         let has_viewport = self.wpviewport.is_some();
@@ -892,6 +925,10 @@ where
     }
 
     fn handle_refresh(&mut self, ev: &mut WindowState<IcedId>, lid: LayerShellId) {
+        // Advance animations right before drawing, in step with the display.
+        if self.hints().animating {
+            self.messages.push(Message::AnimTick(Instant::now()));
+        }
         self.run_update(ev);
 
         let Some(ls_win) = ev.get_unit_with_id(lid) else {
@@ -923,6 +960,7 @@ where
         self.sync_viewport(width, height, scale, &wl_surface);
         self.report_render_caps(false);
         self.run_update(ev);
+        let hints = self.hints();
 
         let Some(comp) = self.compositor.as_mut() else {
             return;
@@ -961,7 +999,11 @@ where
         let style = self.application.style(&theme);
 
         // Apply rounded Wayland input + blur regions before committing.
-        let regions = DockRegions::for_backend(self.is_gpu);
+        let regions = DockRegions {
+            offset_y: hints.offset_y,
+            blur: hints.blur,
+            ..DockRegions::for_backend(self.is_gpu)
+        };
         if let Some(effects) = &mut self.effects {
             effects.apply_regions(&wl_surface, width, height, regions);
         }
@@ -1044,6 +1086,10 @@ where
 
         if !self.messages.is_empty() {
             self.run_update(ev);
+        }
+        // Nothing is redrawn once everything rests.
+        if self.hints().animating {
+            ev.request_refresh(lid, RefreshRequest::NextFrame);
         }
     }
 
@@ -1294,7 +1340,10 @@ where
     let prefers_gpu = prefers_gpu_backend();
     let (init_height, init_margin) = initial_surface_layout(prefers_gpu);
 
+    let last_hints = Arc::new(Mutex::new(FrameHints::default()));
     let program = BridgeProgram {
+        hints: cfg.hints,
+        last_hints: last_hints.clone(),
         boot: cfg.boot,
         update: cfg.update,
         view: cfg.view,
@@ -1312,6 +1361,9 @@ where
     let connection = Connection::connect_to_env()
         .map_err(|err| format!("failed to connect to Wayland display: {err}"))?;
     let start_mode = resolve_start_mode(&connection, &cfg.output);
+    if prefers_gpu {
+        crate::backdrop::prefetch("GLASSKEY_NO_CAPTURE");
+    }
 
     // CRITICAL: Layer::Overlay, KeyboardInteractivity::None, ExclusiveZone(0).
     let ev: WindowState<IcedId> = WindowState::new(cfg.namespace)
@@ -1363,6 +1415,7 @@ where
         configured_layout_for_gpu: prefers_gpu,
         last_reported_size: None,
         init_failed: false,
+        last_hints,
     };
 
     let init_error: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));

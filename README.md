@@ -54,10 +54,10 @@ On the GPU (`wgpu`) layer-shell backend every glass surface is painted by one fr
 
 - **Clear but readable:** instead of laying a milky tint over the backdrop, each material remaps its brightness into a narrow range and keeps (boosts) its colour. The tone follows what is behind: bright wallpaper gives light glass with dark ink, dark wallpaper gives dark glass with white ink.
 - **Edge optics:** rounded bezel refraction with a little dispersion, a rim lit from the upper left, frost that sharpens towards the edge, and a soft shadow.
-- **Press and focus motion:** the keys swell and light up when pressed; the gamepad cursor is a water droplet that stretches towards the next target, necks, and pulls its tail in ([`surface.rs`](crates/glasskey-ui/src/surface.rs)). Frames are only drawn while something moves.
+- **Press and focus motion:** keys type and light up the moment they are touched and stay lit while held; the gamepad cursor glides to the next key in about 0.15 s; the keyboard slides in from the bottom edge once the picture behind it is ready, and back out when closed ([`surface.rs`](crates/glasskey-ui/src/surface.rs)). Frames are only drawn while something moves.
 - **Real backdrop capture on KDE Plasma/KWin:** once per open, the screen hosting the overlay is captured through `org.kde.KWin.ScreenShot2` (async, off the UI thread; KWin hides the caller's own windows). The picture is not live: what changes behind an open overlay is not reflected.
 - **Automatic fallback:** without capture (GNOME, X11, VMs, gamescope, `GLASSKEY_NO_CAPTURE=1`) the glass is a translucent tint over the compositor's blur. On CPU `tiny-skia` the plain Iced theme is used.
-- Tuning: `GLASS_TONE=light|dark` forces the tone; `GLASS_SLOWMO=8` slows every glass animation down 8×.
+- Tuning: `GLASS_TONE=light|dark` forces the tone; `GLASS_SLOWMO=8` slows every glass animation down 8×; `GLASS_MOTION=0|1` turns motion off or on (by default it is off when Plasma's animation speed is set to instant).
 
 ---
 

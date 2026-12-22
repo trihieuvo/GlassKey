@@ -8,7 +8,7 @@ use glasskey_core::{
     layout::rows,
 };
 use iced::{
-    Alignment, Color, Element, Font, Length, Padding, Task, Theme, font,
+    Alignment, Color, Element, Font, Length, Padding, Task, Theme, Vector, font,
     widget::{button, column, container, rich_text, row, span, stack, text},
 };
 
@@ -17,14 +17,14 @@ use crate::{
     cli::OutputTarget,
     fcitx,
     gamepad::PadAction,
-    glass::{self, Area, Droplet, GlassScene, GlassShape, Material, Pulse, Spring},
+    glass::{self, Area, GlassScene, GlassShape, Glide, Material, Pulse, Reveal, Spring},
     icons,
     io::{self, IoHandle},
     layer_host,
     message::{DaemonStatus, ImInfo, Message, RenderCaps},
     preview::{PreviewLine, PreviewState},
     repeat::{self, PointerSource, RepeatSource, RepeatState, RepeatTarget},
-    surface::{self, Glass, Group, Mark},
+    surface::{self, Glass, Group, Mark, Slide},
     theme::{self, KeyStyleKind, KeyVisual},
 };
 
@@ -41,21 +41,37 @@ const FONT_BOLD: Font = Font {
     ..Font::DEFAULT
 };
 
+/// What is holding a key down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Holder {
+    Pointer(PointerSource),
+    Pad(PadAction),
+}
+
+/// A key that is pressed, or still settling from it.
+struct KeyPulse {
+    key: (Layer, usize, usize),
+    by: Holder,
+    pulse: Pulse,
+}
+
 pub struct GlassAnim {
+    /// Slides the dock in from below the screen edge and back.
+    reveal: Reveal,
     /// Opacity of the key labels: they dissolve in after a layer switch.
-    pub label_fade: Spring,
+    label_fade: Spring,
     /// The gamepad cursor.
-    pub drop: Droplet,
-    /// Keys still wobbling from a press.
-    pub pulses: Vec<(Layer, usize, usize, Pulse)>,
+    cursor: Glide,
+    pulses: Vec<KeyPulse>,
     last_tick: Option<Instant>,
 }
 
 impl GlassAnim {
     fn new() -> Self {
         Self {
+            reveal: Reveal::shown(),
             label_fade: Spring::new(1.0, 30.0, 1.0),
-            drop: Droplet::new(),
+            cursor: Glide::new(),
             pulses: Vec::new(),
             last_tick: None,
         }
@@ -63,39 +79,58 @@ impl GlassAnim {
 
     /// The glass stays put on a layer switch: only the labels fade in, and the
     /// cursor is on its new key at once instead of flying there by itself.
-    fn layer_changed(&mut self, fade: bool) {
-        self.label_fade.snap_to(if fade { 0.0 } else { 1.0 });
-        self.label_fade.set_target(1.0);
+    fn layer_changed(&mut self) {
+        if glass::motion_enabled() {
+            self.label_fade.snap_to(0.0);
+            self.label_fade.set_target(1.0);
+        }
         self.pulses.clear();
-        self.drop.clear();
+        self.cursor.clear();
     }
 
-    fn press(&mut self, layer: Layer, row: usize, col: usize) {
-        self.pulses.retain(|p| (p.0, p.1, p.2) != (layer, row, col));
-        self.pulses.push((layer, row, col, Pulse::new()));
+    fn press(&mut self, key: (Layer, usize, usize), by: Holder) {
+        if let Some(p) = self.pulses.iter_mut().find(|p| p.key == key) {
+            // An auto-repeating key simply stays down.
+            if !(p.by == by && p.pulse.is_held()) {
+                p.by = by;
+                p.pulse.press();
+            }
+            return;
+        }
+        self.pulses.push(KeyPulse { key, by, pulse: Pulse::hold() });
     }
 
-    fn pulse(&self, layer: Layer, row: usize, col: usize) -> Option<&Pulse> {
-        self.pulses
-            .iter()
-            .find(|p| (p.0, p.1, p.2) == (layer, row, col))
-            .map(|p| &p.3)
+    fn release(&mut self, matches: impl Fn(Holder) -> bool) {
+        for p in self.pulses.iter_mut().filter(|p| matches(p.by)) {
+            p.pulse.release();
+        }
+    }
+
+    fn pulse(&self, key: (Layer, usize, usize)) -> Option<&Pulse> {
+        self.pulses.iter().find(|p| p.key == key).map(|p| &p.pulse)
     }
 
     pub fn is_animating(&self) -> bool {
-        !self.label_fade.is_settled() || self.drop.is_animating() || !self.pulses.is_empty()
+        self.reveal.is_animating()
+            || !self.label_fade.is_settled()
+            || self.cursor.is_animating()
+            || self.pulses.iter().any(|p| p.pulse.is_animating())
     }
 
-    fn step(&mut self, now: Instant) {
+    fn step(&mut self, now: Instant, ready: bool) {
         let dt = self
             .last_tick
-            .map_or(1.0 / 60.0, |prev| now.saturating_duration_since(prev).as_secs_f32())
+            .map_or(1.0 / 120.0, |prev| now.saturating_duration_since(prev).as_secs_f32())
             .clamp(0.0, 0.05);
         self.last_tick = Some(now);
         let dt = glass::motion_dt(dt);
+        self.reveal.step(dt, ready);
         self.label_fade.step(dt);
-        self.drop.step(dt);
-        self.pulses.retain_mut(|p| p.3.step(dt));
+        self.cursor.step(dt);
+        self.pulses.retain_mut(|p| {
+            p.pulse.step(dt);
+            p.pulse.is_alive()
+        });
         if !self.is_animating() {
             self.last_tick = None;
         }
@@ -119,6 +154,10 @@ pub struct GlassKeyUi {
 
 impl GlassKeyUi {
     fn new(layer_shell_mode: bool) -> Self {
+        let mut anim = GlassAnim::new();
+        if layer_shell_mode && layer_host::prefers_gpu_backend() {
+            anim.reveal = Reveal::hidden();
+        }
         let daemon_status = if io::is_no_daemon() {
             DaemonStatus::Preview
         } else {
@@ -137,7 +176,7 @@ impl GlassKeyUi {
             },
             backdrop: None,
             capture_started: false,
-            anim: GlassAnim::new(),
+            anim,
             io: io::handle(),
             layer_shell_mode,
             gamepad_focus_visible: false,
@@ -154,8 +193,15 @@ impl GlassKeyUi {
     }
 }
 
-fn emit_key(ui: &mut GlassKeyUi, row: usize, col: usize, now: Instant) {
-    ui.anim.press(ui.osk.layer(), row, col);
+/// Presses a key on screen; the CPU path has its own plain pressed style.
+fn show_press(ui: &mut GlassKeyUi, row: usize, col: usize, by: Holder) {
+    if ui.render_caps.is_gpu {
+        ui.anim.press((ui.osk.layer(), row, col), by);
+    }
+}
+
+fn emit_key(ui: &mut GlassKeyUi, row: usize, col: usize, by: Holder, now: Instant) {
+    show_press(ui, row, col, by);
     let events = ui.osk.press_key(row, col, now);
     ui.preview.observe_events(&events);
     if !events.is_empty()
@@ -165,8 +211,11 @@ fn emit_key(ui: &mut GlassKeyUi, row: usize, col: usize, now: Instant) {
     }
 }
 
-fn emit_direct_key(ui: &mut GlassKeyUi, code: u16) {
-    wobble(ui, |kind| matches!(kind, KeyKind::Key(c) if c == code));
+/// A close is finished after this long even if the screen shows no more frames.
+const LEAVE_DEADLINE: std::time::Duration = std::time::Duration::from_millis(400);
+
+fn emit_direct_key(ui: &mut GlassKeyUi, code: u16, by: PadAction) {
+    show_shortcut(ui, by, |kind| matches!(kind, KeyKind::Key(c) if c == code));
     let events = ui.osk.press_direct_key(code);
     ui.preview.observe_events(&events);
     if !events.is_empty()
@@ -176,14 +225,14 @@ fn emit_direct_key(ui: &mut GlassKeyUi, code: u16) {
     }
 }
 
-/// Wobbles the key a gamepad shortcut stands for.
-fn wobble(ui: &mut GlassKeyUi, matches: impl Fn(KeyKind) -> bool) {
+/// Presses the key a gamepad shortcut stands for.
+fn show_shortcut(ui: &mut GlassKeyUi, by: PadAction, matches: impl Fn(KeyKind) -> bool) {
     let layer = ui.osk.layer();
     let found = rows(layer).iter().enumerate().find_map(|(r, row)| {
         row.iter().position(|key| matches(key.kind)).map(|c| (r, c))
     });
     if let Some((row, col)) = found {
-        ui.anim.press(layer, row, col);
+        show_press(ui, row, col, Holder::Pad(by));
     }
 }
 
@@ -256,72 +305,111 @@ fn key_areas(ui: &GlassKeyUi) -> Vec<Vec<Area>> {
         .collect()
 }
 
-/// Points the gamepad droplet at the focused key.
-fn sync_drop(ui: &mut GlassKeyUi) {
-    if !ui.gamepad_focus_visible {
-        ui.anim.drop.clear();
+/// Points the gamepad cursor at the focused key.
+fn sync_cursor(ui: &mut GlassKeyUi) {
+    if !ui.gamepad_focus_visible || !ui.render_caps.is_gpu {
+        ui.anim.cursor.clear();
         return;
     }
     let (r, c) = ui.osk.focus();
     if let Some(area) = key_areas(ui).get(r).and_then(|row| row.get(c)) {
-        ui.anim.drop.retarget(*area);
+        ui.anim.cursor.retarget(*area, theme::RADIUS_KEY);
     }
 }
 
-/// True once the droplet has all but arrived on this key and turned solid: its
-/// label then takes the droplet's ink.
-fn under_drop(ui: &GlassKeyUi, key: Area) -> bool {
+/// True once the cursor covers most of this key: its label then takes the
+/// cursor's ink.
+fn under_cursor(ui: &GlassKeyUi, key: Area) -> bool {
     ui.anim
-        .drop
+        .cursor
         .frame()
-        .is_some_and(|f| f.solid > 0.45 && f.head.cover_of(key) > 0.5)
+        .is_some_and(|(cursor, _)| cursor.cover_of(key) > 0.55)
+}
+
+/// The dock slides by its own height plus its margins.
+fn slide_offset(ui: &GlassKeyUi) -> f32 {
+    ui.anim.reveal.away() * surface_size(ui).1
+}
+
+fn frame_hints(ui: &GlassKeyUi) -> layer_host::FrameHints {
+    layer_host::FrameHints {
+        animating: ui.anim.is_animating(),
+        offset_y: slide_offset(ui).round() as i32,
+        // With a picture of what is behind, the shader does all the frosting.
+        blur: ui.backdrop.is_none() && !ui.anim.reveal.is_waiting(),
+    }
+}
+
+/// Messages from someone typing or tapping, as opposed to news from elsewhere.
+fn is_input(message: &Message) -> bool {
+    matches!(
+        message,
+        Message::KeyDown(..)
+            | Message::RepeatTick(_)
+            | Message::SwitchLayer(_)
+            | Message::CycleInputMethod
+            | Message::PadDown(_)
+    )
 }
 
 fn update(ui: &mut GlassKeyUi, message: Message) -> Task<Message> {
     let layer = ui.osk.layer();
     let task = apply(ui, message);
-    if ui.osk.layer() != layer {
-        ui.anim.layer_changed(ui.render_caps.is_gpu);
+    if ui.osk.layer() != layer && ui.render_caps.is_gpu {
+        ui.anim.layer_changed();
     }
-    sync_drop(ui);
+    sync_cursor(ui);
     task
 }
 
 fn apply(ui: &mut GlassKeyUi, message: Message) -> Task<Message> {
+    if ui.anim.reveal.is_leaving() && is_input(&message) {
+        return Task::none();
+    }
     match message {
-        Message::KeyPressed(r, c) => {
-            ui.gamepad_focus_visible = false;
-            emit_key(ui, r, c, Instant::now());
-            Task::none()
-        }
-        Message::RepeatKeyDown(r, c, source) => {
+        Message::KeyDown(r, c, source) => {
             ui.gamepad_focus_visible = false;
             let now = Instant::now();
-            let repeat_source = RepeatSource::Pointer(source);
+            let repeatable = rows(ui.osk.layer())
+                .get(r)
+                .and_then(|row| row.get(c))
+                .is_some_and(repeat::is_repeatable);
             // Never let a second finger steal an active hold from another source.
-            if ui
-                .repeat
-                .active()
-                .is_none_or(|active| active.source == repeat_source)
+            if repeatable
+                && ui
+                    .repeat
+                    .active()
+                    .is_none_or(|active| active.source == RepeatSource::Pointer(source))
             {
                 ui.repeat.start(ui.osk.layer(), r, c, source, now);
             }
-            emit_key(ui, r, c, now);
+            emit_key(ui, r, c, Holder::Pointer(source), now);
             Task::none()
         }
         Message::RepeatTick(generation) => {
             let now = Instant::now();
-            if let Some(target) = ui.repeat.poll(generation, now) {
+            let holder = ui.repeat.active().map(|active| match active.source {
+                RepeatSource::Pointer(source) => Holder::Pointer(source),
+                RepeatSource::PadAccept => Holder::Pad(PadAction::Accept),
+                RepeatSource::PadDirect(KEY_SPACE) => Holder::Pad(PadAction::Space),
+                RepeatSource::PadDirect(_) => Holder::Pad(PadAction::Backspace),
+                RepeatSource::PadNav(dir) => Holder::Pad(PadAction::Nav(dir)),
+            });
+            if let Some(target) = ui.repeat.poll(generation, now)
+                && let Some(holder) = holder
+            {
                 match target {
                     RepeatTarget::GridKey { layer, row, col } => {
                         if layer == ui.osk.layer() {
-                            emit_key(ui, row, col, now);
+                            emit_key(ui, row, col, holder, now);
                         } else {
                             ui.repeat.stop();
                         }
                     }
                     RepeatTarget::DirectKey(code) => {
-                        emit_direct_key(ui, code);
+                        if let Holder::Pad(action) = holder {
+                            emit_direct_key(ui, code, action);
+                        }
                     }
                     RepeatTarget::Nav(dir) => {
                         let (dx, dy) = dir.delta();
@@ -333,10 +421,12 @@ fn apply(ui: &mut GlassKeyUi, message: Message) -> Task<Message> {
         }
         Message::PointerReleased(source) => {
             ui.repeat.stop_for_source(source);
+            ui.anim.release(|by| by == Holder::Pointer(source));
             Task::none()
         }
         Message::CancelRepeat => {
             ui.repeat.stop();
+            ui.anim.release(|_| true);
             Task::none()
         }
         Message::SwitchLayer(layer) => {
@@ -356,6 +446,7 @@ fn apply(ui: &mut GlassKeyUi, message: Message) -> Task<Message> {
             ui.gamepad_focus_visible = connected;
             if !connected {
                 ui.repeat.stop();
+                ui.anim.release(|by| matches!(by, Holder::Pad(_)));
             }
             Task::none()
         }
@@ -372,7 +463,7 @@ fn apply(ui: &mut GlassKeyUi, message: Message) -> Task<Message> {
                     let (r, c) = ui.osk.focus();
                     let layer_before = ui.osk.layer();
                     let repeatable = repeat::is_repeatable(ui.osk.focused_key());
-                    emit_key(ui, r, c, now);
+                    emit_key(ui, r, c, Holder::Pad(action), now);
                     if ui.osk.layer() != layer_before {
                         ui.repeat.stop();
                     } else if repeatable {
@@ -380,11 +471,11 @@ fn apply(ui: &mut GlassKeyUi, message: Message) -> Task<Message> {
                     }
                 }
                 PadAction::Backspace => {
-                    emit_direct_key(ui, KEY_BACKSPACE);
+                    emit_direct_key(ui, KEY_BACKSPACE, action);
                     ui.repeat.start_direct_key(KEY_BACKSPACE, now);
                 }
                 PadAction::Space => {
-                    emit_direct_key(ui, KEY_SPACE);
+                    emit_direct_key(ui, KEY_SPACE, action);
                     ui.repeat.start_direct_key(KEY_SPACE, now);
                 }
                 PadAction::Close => {
@@ -392,11 +483,13 @@ fn apply(ui: &mut GlassKeyUi, message: Message) -> Task<Message> {
                 }
                 PadAction::Enter => {
                     ui.repeat.stop();
-                    emit_direct_key(ui, KEY_ENTER);
+                    emit_direct_key(ui, KEY_ENTER, action);
                 }
                 PadAction::Shift => {
                     ui.repeat.stop();
-                    wobble(ui, |kind| matches!(kind, KeyKind::Modifier(Modifier::Shift)));
+                    show_shortcut(ui, action, |kind| {
+                        matches!(kind, KeyKind::Modifier(Modifier::Shift))
+                    });
                     ui.osk.tap_modifier(Modifier::Shift, now);
                 }
                 PadAction::LayerPrev => {
@@ -421,6 +514,7 @@ fn apply(ui: &mut GlassKeyUi, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::PadUp(action) => {
+            ui.anim.release(|by| by == Holder::Pad(action));
             match action {
                 PadAction::Nav(dir) => {
                     ui.repeat.stop_for_repeat_source(RepeatSource::PadNav(dir));
@@ -446,15 +540,34 @@ fn apply(ui: &mut GlassKeyUi, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::CloseRequested | Message::RemoteClose => {
+            if ui.anim.reveal.is_leaving() {
+                return Task::none();
+            }
             ui.repeat.stop();
             ui.osk.reset_modifiers();
-            if let Some(io) = ui.io.as_ref() {
+            let slides = ui.layer_shell_mode && ui.render_caps.is_gpu;
+            if ui.anim.reveal.leave() && slides {
+                // Should the screen go dark, no more frames come to end the slide.
+                let (tx, rx) = futures_channel::oneshot::channel();
+                std::thread::spawn(move || {
+                    std::thread::sleep(LEAVE_DEADLINE);
+                    let _ = tx.send(());
+                });
+                return Task::perform(rx, |_| Message::Quit);
+            }
+            apply(ui, Message::Quit)
+        }
+        Message::Quit => {
+            if let Some(io) = ui.io.take() {
                 io.shutdown_sync();
             }
             iced::exit()
         }
         Message::RenderCaps(caps) => {
             ui.render_caps = caps;
+            if !caps.is_gpu && ui.anim.reveal.is_waiting() {
+                ui.anim.reveal = Reveal::shown();
+            }
             if caps.is_gpu && !ui.capture_started && caps.surface_w > 1.0 && caps.surface_h > 1.0 {
                 ui.capture_started = true;
                 crate::backdrop::spawn_surface_capture(
@@ -472,7 +585,11 @@ fn apply(ui: &mut GlassKeyUi, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::AnimTick(now) => {
-            ui.anim.step(now);
+            let ready = ui.backdrop.is_some() || crate::backdrop::unavailable();
+            ui.anim.step(now, ready);
+            if ui.anim.reveal.is_gone() {
+                return apply(ui, Message::Quit);
+            }
             Task::none()
         }
         Message::DaemonStatus(status) => {
@@ -498,41 +615,13 @@ fn apply(ui: &mut GlassKeyUi, message: Message) -> Task<Message> {
 }
 
 fn subscription(ui: &GlassKeyUi) -> iced::Subscription<Message> {
-    let mut subs = vec![
+    iced::Subscription::batch([
         io::subscription(),
         repeat::subscription(ui.repeat.active()),
         iced::window::close_requests().map(|_| Message::RemoteClose),
         iced::event::listen_with(global_release_event),
         iced::Subscription::run(crate::backdrop::backdrop_stream).map(Message::Backdrop),
-    ];
-    if ui.anim.is_animating() {
-        subs.push(iced::Subscription::run(glass_tick_stream).map(Message::AnimTick));
-    }
-    iced::Subscription::batch(subs)
-}
-fn glass_tick_stream() -> impl futures_util::Stream<Item = Instant> + Send + 'static {
-    use std::{
-        pin::Pin,
-        task::{Context, Poll},
-    };
-    use futures_util::Stream;
-    use std::time::Duration;
-
-    let (tx, rx) = futures_channel::mpsc::unbounded();
-    std::thread::spawn(move || {
-        while tx.unbounded_send(Instant::now()).is_ok() {
-            std::thread::sleep(Duration::from_millis(16));
-        }
-    });
-
-    struct TickStream(futures_channel::mpsc::UnboundedReceiver<Instant>);
-    impl Stream for TickStream {
-        type Item = Instant;
-        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            Pin::new(&mut self.0).poll_next(cx)
-        }
-    }
-    TickStream(rx)
+    ])
 }
 
 fn global_release_event(
@@ -630,7 +719,7 @@ fn view(ui: &GlassKeyUi) -> Element<'_, Message> {
         Padding::ZERO
     };
 
-    container(dock)
+    let surface = container(dock)
         .width(Length::Fill)
         .height(Length::Fill)
         .padding(outer_pad)
@@ -638,8 +727,8 @@ fn view(ui: &GlassKeyUi) -> Element<'_, Message> {
             background: None,
             text_color: Some(theme::ink(theme::TEXT_PRIMARY)),
             ..container::Style::default()
-        })
-        .into()
+        });
+    Slide::new(surface, Vector::new(0.0, slide_offset(ui))).into()
 }
 
 fn build_glass_scene(ui: &GlassKeyUi, shader_active: bool) -> GlassScene {
@@ -671,11 +760,10 @@ fn build_glass_scene(ui: &GlassKeyUi, shader_active: bool) -> GlassScene {
                 KeyStyleKind::Special => Material::key_quiet(tone),
                 KeyStyleKind::ActiveCrystal => Material::crystal(tone),
             };
-            let pulse = ui.anim.pulse(layer, r_idx, c_idx);
+            let pulse = ui.anim.pulse((layer, r_idx, c_idx));
             let light = pulse.map(|p| {
                 let (cx, cy) = area.center();
-                let (dx, dy) = p.grow();
-                area = area.grow(dx, dy);
+                area = area.grow(p.grow(), p.grow());
                 (cx, cy, p.light())
             });
             let mut shape = GlassShape::new(area, theme::RADIUS_KEY, material);
@@ -686,23 +774,18 @@ fn build_glass_scene(ui: &GlassKeyUi, shader_active: bool) -> GlassScene {
         }
     }
 
-    // The gamepad cursor, over the keys: a clear lens in flight, crystal at rest.
-    if let Some(frame) = ui.anim.drop.frame() {
-        let material = Material::lens(tone).lerp(Material::crystal(tone), frame.solid);
-        let mut head = frame.head.grow(1.5, 1.5);
+    // The gamepad cursor, over the keys and under their labels.
+    if let Some((area, radius)) = ui.anim.cursor.frame() {
+        let mut head = area.grow(1.5, 1.5);
         let (r, c) = ui.osk.focus();
-        let mut light = None;
-        if let Some(p) = ui.anim.pulse(layer, r, c) {
-            let (cx, cy) = head.center();
-            let (dx, dy) = p.grow();
-            head = head.grow(dx, dy);
-            light = Some((cx, cy, p.light()));
+        let pulse = ui.anim.pulse((layer, r, c));
+        if let Some(p) = pulse {
+            head = head.grow(p.grow(), p.grow());
         }
-        let round = head.w.min(head.h) * 0.5;
-        let radius = round + (theme::RADIUS_KEY + 1.0 - round) * frame.solid;
-        let mut shape = GlassShape::new(head, radius, material).tail(frame.tail);
-        if let Some((x, y, strength)) = light {
-            shape = shape.light(x, y, strength);
+        let mut shape = GlassShape::new(head, radius + 1.0, Material::crystal(tone));
+        if let Some(p) = pulse {
+            let (cx, cy) = head.center();
+            shape = shape.light(cx, cy, p.light());
         }
         scene.push(shape);
     }
@@ -710,10 +793,22 @@ fn build_glass_scene(ui: &GlassKeyUi, shader_active: bool) -> GlassScene {
     scene
 }
 
+/// The rest of the UI is English; the hint alone follows the system language.
+fn placeholder() -> &'static str {
+    static VIETNAMESE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let vietnamese = *VIETNAMESE.get_or_init(|| {
+        ["LC_ALL", "LC_MESSAGES", "LANG"]
+            .iter()
+            .find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))
+            .is_some_and(|v| v.starts_with("vi"))
+    });
+    if vietnamese { "Gõ để xem trước…" } else { "Type to preview…" }
+}
+
 fn preview_bar(ui: &GlassKeyUi, shader_active: bool) -> Element<'_, Message> {
     let line = ui.preview.line(Instant::now());
     let content: Element<'_, Message> = if line.is_placeholder() {
-        text("Gõ để xem trước…")
+        text(placeholder())
             .size(15.0)
             .font(FONT_MEDIUM)
             .color(theme::ink(theme::TEXT_MUTED))
@@ -859,14 +954,13 @@ fn utility_bar(ui: &GlassKeyUi, shader_active: bool) -> Element<'_, Message> {
         .spacing(3.0)
         .align_y(Alignment::Center);
     let track: Element<'_, Message> = if shader_active {
-        let droplet = Group::new(
+        let highlight = Group::new(
             segments,
             Mark::Selected,
             layer as u64,
             Material::selected(tone),
-            Material::lens(tone),
         );
-        Glass::new(container(droplet).padding(3.0), theme::RADIUS_TRACK)
+        Glass::new(container(highlight).padding(3.0), theme::RADIUS_TRACK)
             .material(Material::key_quiet(tone))
             .into()
     } else {
@@ -912,7 +1006,10 @@ fn utility_bar(ui: &GlassKeyUi, shader_active: bool) -> Element<'_, Message> {
         right = right.push(legend);
     }
 
-    let close_btn = button(icons::close_icon(14.5, theme::ink(theme::TEXT_SECONDARY)))
+    let close_btn = button(iced::widget::center(icons::close_icon(
+        20.0,
+        theme::ink(theme::TEXT_SECONDARY),
+    )))
         .width(Length::Fixed(34.0))
         .height(Length::Fixed(32.0))
         .padding(0.0)
@@ -1038,23 +1135,23 @@ fn keycap_widget<'a>(
 
     let is_focused = ui.gamepad_focus_visible && ui.osk.focus() == (row_idx, col_idx);
     let is_gpu = ui.layer_shell_mode && ui.render_caps.is_gpu;
-    // The glass shader marks focus with the droplet alone; the CPU path dims the rest.
+    // The glass shader marks focus with the cursor alone; the CPU path dims the rest.
     let dimmed = !shader_active && ui.gamepad_focus_visible && !is_focused;
-    let on_drop = shader_active
+    let on_cursor = shader_active
         && key_areas(ui)
             .get(row_idx)
             .and_then(|row| row.get(col_idx))
-            .is_some_and(|area| under_drop(ui, *area));
+            .is_some_and(|area| under_cursor(ui, *area));
     let visual = KeyVisual::new(style_kind, is_focused, dimmed, is_gpu)
         .with_shader_bg(shader_active);
 
     let active_crystal = style_kind == KeyStyleKind::ActiveCrystal;
-    let solid_ink = active_crystal || on_drop;
+    let solid_ink = active_crystal || on_cursor;
     let fade = ui.anim.label_fade.value.clamp(0.0, 1.0);
     let faded = |color: Color| Color { a: color.a * fade, ..color };
     let primary_color = faded(if solid_ink {
         theme::on_crystal()
-    } else if is_focused {
+    } else if is_focused && !shader_active {
         theme::ink(theme::TEXT_PRIMARY)
     } else if style_kind == KeyStyleKind::Special {
         if dimmed {
@@ -1071,8 +1168,8 @@ fn keycap_widget<'a>(
     let (primary_label, hint_label) = format_key_labels(key, shift_active, caps_lock);
     let font_size = key_font_size(key, &primary_label);
 
-    let main_text: Element<'a, Message> = if matches!(key.id, "backspace" | "sym_backspace") {
-        container(icons::backspace_icon(20.0, primary_color))
+    let main_text: Element<'a, Message> = if let Some(glyph) = icons::key_glyph(key.id) {
+        container(icons::key_icon(glyph, 20.0, primary_color))
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Alignment::Center)
@@ -1082,7 +1179,7 @@ fn keycap_widget<'a>(
         container(
             text(primary_label)
                 .size(font_size)
-                .font(if active_crystal || is_focused {
+                .font(if solid_ink || (is_focused && !shader_active) {
                     FONT_BOLD
                 } else {
                     FONT_SEMIBOLD
@@ -1162,25 +1259,15 @@ fn keycap_widget<'a>(
         base_content
     };
 
-    if repeat::is_repeatable(key) {
-        RepeatKey::new(
-            content,
-            Length::FillPortion(key.width_units),
-            Length::Fill,
-            visual,
-            move |source| Message::RepeatKeyDown(row_idx, col_idx, source),
-            Message::PointerReleased,
-        )
-        .into()
-    } else {
-        button(content)
-            .width(Length::FillPortion(key.width_units))
-            .height(Length::Fill)
-            .padding(0.0)
-            .style(theme::key_button_style(visual))
-            .on_press(Message::KeyPressed(row_idx, col_idx))
-            .into()
-    }
+    TouchKey::new(
+        content,
+        Length::FillPortion(key.width_units),
+        Length::Fill,
+        visual,
+        move |source| Message::KeyDown(row_idx, col_idx, source),
+        Message::PointerReleased,
+    )
+    .into()
 }
 
 fn is_special_key_id(id: &str) -> bool {
@@ -1296,18 +1383,18 @@ fn key_font_size(key: &KeyDef, label: &str) -> f32 {
 }
 
 #[derive(Debug, Default)]
-struct RepeatKeyState {
+struct TouchKeyState {
     is_pressed: bool,
     active_pointer: Option<PointerSource>,
     hovered: bool,
 }
 
-/// Lightweight press-triggered keycap widget for auto-repeating keys.
+/// Keycap that types the moment it is touched.
 ///
 /// Unlike `iced::widget::button` (which emits `on_press` on release), this widget
 /// fires immediately on pointer/touch down and clears visual press state on matching
 /// release, touch loss, or window unfocus while rendering the exact `key_button_style`.
-struct RepeatKey<'a, Msg> {
+struct TouchKey<'a, Msg> {
     content: Element<'a, Msg>,
     width: Length,
     height: Length,
@@ -1316,7 +1403,7 @@ struct RepeatKey<'a, Msg> {
     on_release: Box<dyn Fn(PointerSource) -> Msg + 'a>,
 }
 
-impl<'a, Msg> RepeatKey<'a, Msg> {
+impl<'a, Msg> TouchKey<'a, Msg> {
     fn new(
         content: impl Into<Element<'a, Msg>>,
         width: Length,
@@ -1336,13 +1423,13 @@ impl<'a, Msg> RepeatKey<'a, Msg> {
     }
 }
 
-impl<Msg> iced_core::Widget<Msg, Theme, iced_renderer::Renderer> for RepeatKey<'_, Msg> {
+impl<Msg> iced_core::Widget<Msg, Theme, iced_renderer::Renderer> for TouchKey<'_, Msg> {
     fn tag(&self) -> iced_core::widget::tree::Tag {
-        iced_core::widget::tree::Tag::of::<RepeatKeyState>()
+        iced_core::widget::tree::Tag::of::<TouchKeyState>()
     }
 
     fn state(&self) -> iced_core::widget::tree::State {
-        iced_core::widget::tree::State::new(RepeatKeyState::default())
+        iced_core::widget::tree::State::new(TouchKeyState::default())
     }
 
     fn children(&self) -> Vec<iced_core::widget::Tree> {
@@ -1422,7 +1509,7 @@ impl<Msg> iced_core::Widget<Msg, Theme, iced_renderer::Renderer> for RepeatKey<'
         }
 
         let bounds = layout.bounds();
-        let state = tree.state.downcast_mut::<RepeatKeyState>();
+        let state = tree.state.downcast_mut::<TouchKeyState>();
 
         match event {
             iced_core::Event::Mouse(iced_core::mouse::Event::ButtonPressed(
@@ -1497,7 +1584,12 @@ impl<Msg> iced_core::Widget<Msg, Theme, iced_renderer::Renderer> for RepeatKey<'
             _ => {}
         }
 
-        let is_hovered = cursor.is_over(bounds);
+        // Only a mouse hovers: a finger leaves the cursor behind where it was.
+        let is_hovered = match event {
+            iced_core::Event::Mouse(_) => cursor.is_over(bounds),
+            iced_core::Event::Touch(_) => false,
+            _ => state.hovered,
+        };
         if state.hovered != is_hovered {
             state.hovered = is_hovered;
             shell.request_redraw();
@@ -1532,10 +1624,10 @@ impl<Msg> iced_core::Widget<Msg, Theme, iced_renderer::Renderer> for RepeatKey<'
         use iced_core::Renderer as _;
 
         let bounds = layout.bounds();
-        let state = tree.state.downcast_ref::<RepeatKeyState>();
+        let state = tree.state.downcast_ref::<TouchKeyState>();
         let status = if state.is_pressed {
             button::Status::Pressed
-        } else if cursor.is_over(bounds) {
+        } else if state.hovered {
             button::Status::Hovered
         } else {
             button::Status::Active
@@ -1575,8 +1667,8 @@ impl<Msg> iced_core::Widget<Msg, Theme, iced_renderer::Renderer> for RepeatKey<'
     }
 }
 
-impl<'a, Msg: 'a> From<RepeatKey<'a, Msg>> for Element<'a, Msg> {
-    fn from(key: RepeatKey<'a, Msg>) -> Self {
+impl<'a, Msg: 'a> From<TouchKey<'a, Msg>> for Element<'a, Msg> {
+    fn from(key: TouchKey<'a, Msg>) -> Self {
         Element::new(key)
     }
 }
@@ -1695,6 +1787,7 @@ pub fn run_layer_shell(output: OutputTarget) -> Result<(), String> {
         view,
         subscription,
         style: layer_style,
+        hints: frame_hints,
     })
 }
 
@@ -1717,13 +1810,75 @@ mod tests {
         let _ = update(&mut ui, Message::GamepadConnected(true));
         for action in [PadAction::LayerNext, PadAction::LayerPrev] {
             let _ = update(&mut ui, Message::PadDown(action));
-            assert!(!ui.anim.drop.is_animating(), "the cursor must not fly");
-            assert_eq!(ui.anim.drop.frame().unwrap().solid, 1.0);
+            assert!(!ui.anim.cursor.is_animating(), "the cursor must not fly");
+            assert!(ui.anim.cursor.frame().is_some());
             assert!(!ui.anim.label_fade.is_settled(), "labels fade in");
             for _ in 0..30 {
                 ui.anim.label_fade.step(1.0 / 60.0);
             }
             assert_eq!(ui.anim.label_fade.value, 1.0);
+        }
+    }
+
+    fn gpu_ui() -> GlassKeyUi {
+        let mut ui = GlassKeyUi::new_layer_shell();
+        ui.render_caps.is_gpu = true;
+        ui.anim.reveal = Reveal::shown();
+        ui
+    }
+
+    /// Plays frames until nothing moves.
+    fn settle(ui: &mut GlassKeyUi) {
+        let mut now = Instant::now();
+        for _ in 0..600 {
+            if !ui.anim.is_animating() {
+                return;
+            }
+            now += std::time::Duration::from_millis(8);
+            let _ = update(ui, Message::AnimTick(now));
+        }
+        panic!("still animating after five seconds");
+    }
+
+    #[test]
+    fn a_key_stays_lit_until_its_own_finger_lets_go() {
+        let mut ui = gpu_ui();
+        let (left, right) = (PointerSource::Touch(1), PointerSource::Touch(2));
+        let _ = update(&mut ui, Message::KeyDown(1, 1, left));
+        let _ = update(&mut ui, Message::KeyDown(1, 2, right));
+        settle(&mut ui);
+        let _ = update(&mut ui, Message::PointerReleased(right));
+        settle(&mut ui);
+        assert!(ui.anim.pulse((Layer::Main, 1, 1)).is_some_and(Pulse::is_held));
+        assert!(ui.anim.pulse((Layer::Main, 1, 2)).is_none());
+        let _ = update(&mut ui, Message::PointerReleased(left));
+        settle(&mut ui);
+        assert!(ui.anim.pulses.is_empty());
+    }
+
+    #[test]
+    fn closing_slides_out_first_and_ignores_typing() {
+        let mut ui = gpu_ui();
+        let _ = update(&mut ui, Message::CloseRequested);
+        assert!(ui.anim.reveal.is_leaving() && frame_hints(&ui).animating);
+        let _ = update(&mut ui, Message::KeyDown(1, 1, PointerSource::Mouse));
+        assert!(ui.anim.pulses.is_empty());
+        settle(&mut ui);
+        assert!(ui.anim.reveal.is_gone());
+        assert_eq!(slide_offset(&ui), surface_size(&ui).1);
+    }
+
+    #[test]
+    fn cpu_rendering_never_animates() {
+        let mut ui = GlassKeyUi::new_floating();
+        for message in [
+            Message::GamepadConnected(true),
+            Message::PadDown(PadAction::LayerNext),
+            Message::PadDown(PadAction::Accept),
+            Message::KeyDown(0, 0, PointerSource::Mouse),
+        ] {
+            let _ = update(&mut ui, message);
+            assert!(!ui.anim.is_animating());
         }
     }
 

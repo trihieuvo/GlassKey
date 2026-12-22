@@ -47,8 +47,8 @@ pub struct ImInfo {
 
 #[derive(Debug, Clone)]
 pub enum Message {
-    KeyPressed(usize, usize),
-    RepeatKeyDown(usize, usize, PointerSource),
+    /// A key was touched or clicked, at (row, column).
+    KeyDown(usize, usize, PointerSource),
     RepeatTick(u64),
     PointerReleased(PointerSource),
     CancelRepeat,
@@ -56,6 +56,8 @@ pub enum Message {
     CycleInputMethod,
     CloseRequested,
     RemoteClose,
+    /// The dock has slid away: let go of everything and exit.
+    Quit,
     RenderCaps(RenderCaps),
     Backdrop(Arc<BackdropImage>),
     AnimTick(std::time::Instant),

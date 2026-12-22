@@ -123,7 +123,7 @@ impl canvas::Program<Message> for CloseIconProgram {
         let s = bounds.width.min(bounds.height) / 24.0;
         let stroke = Stroke::default()
             .with_color(self.color)
-            .with_width((2.35 * s).max(1.4))
+            .with_width((1.9 * s).max(1.4))
             .with_line_cap(LineCap::Round);
         frame.stroke(
             &Path::line(Point::new(6.5 * s, 6.5 * s), Point::new(17.5 * s, 17.5 * s)),
@@ -137,19 +137,63 @@ impl canvas::Program<Message> for CloseIconProgram {
     }
 }
 
-/// Crisp vector Backspace icon (left-pointing pentagon outline with centered `×`).
-pub fn backspace_icon<'a>(size: f32, color: Color) -> Element<'a, Message> {
-    canvas::Canvas::new(BackspaceIconProgram { color })
+/// Keys drawn as an icon instead of a font glyph, which varies between fonts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyGlyph {
+    Backspace,
+    Enter,
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+pub fn key_glyph(id: &str) -> Option<KeyGlyph> {
+    Some(match id.strip_prefix("sym_").unwrap_or(id) {
+        "backspace" => KeyGlyph::Backspace,
+        "enter" => KeyGlyph::Enter,
+        "up" => KeyGlyph::Up,
+        "down" => KeyGlyph::Down,
+        "left" => KeyGlyph::Left,
+        "right" => KeyGlyph::Right,
+        _ => return None,
+    })
+}
+
+pub fn key_icon<'a>(glyph: KeyGlyph, size: f32, color: Color) -> Element<'a, Message> {
+    canvas::Canvas::new(KeyIconProgram { glyph, color })
         .width(Length::Fixed(size))
         .height(Length::Fixed(size))
         .into()
 }
 
-struct BackspaceIconProgram {
+struct KeyIconProgram {
+    glyph: KeyGlyph,
     color: Color,
 }
 
-impl canvas::Program<Message> for BackspaceIconProgram {
+impl KeyIconProgram {
+    /// Polylines on a 24×24 grid.
+    fn lines(&self) -> &'static [&'static [(f32, f32)]] {
+        match self.glyph {
+            KeyGlyph::Backspace => &[
+                &[(21.0, 6.0), (8.5, 6.0), (2.5, 12.0), (8.5, 18.0), (21.0, 18.0), (21.0, 6.0)],
+                &[(11.5, 9.5), (16.5, 14.5)],
+                &[(16.5, 9.5), (11.5, 14.5)],
+            ],
+            KeyGlyph::Enter => &[
+                &[(19.0, 5.5), (19.0, 13.5), (5.0, 13.5)],
+                &[(9.5, 9.0), (5.0, 13.5), (9.5, 18.0)],
+            ],
+            KeyGlyph::Up => &[&[(12.0, 19.0), (12.0, 5.0)], &[(6.0, 11.0), (12.0, 5.0), (18.0, 11.0)]],
+            KeyGlyph::Down => &[&[(12.0, 5.0), (12.0, 19.0)], &[(6.0, 13.0), (12.0, 19.0), (18.0, 13.0)]],
+            KeyGlyph::Left => &[&[(19.0, 12.0), (5.0, 12.0)], &[(11.0, 6.0), (5.0, 12.0), (11.0, 18.0)]],
+            KeyGlyph::Right => &[&[(5.0, 12.0), (19.0, 12.0)], &[(13.0, 6.0), (19.0, 12.0), (13.0, 18.0)]],
+        }
+    }
+}
+
+impl canvas::Program<Message> for KeyIconProgram {
     type State = ();
 
     fn draw(
@@ -164,28 +208,18 @@ impl canvas::Program<Message> for BackspaceIconProgram {
         let s = bounds.width.min(bounds.height) / 24.0;
         let stroke = Stroke::default()
             .with_color(self.color)
-            .with_width((1.9 * s).max(1.3))
+            .with_width((2.0 * s).max(1.3))
             .with_line_cap(LineCap::Round)
             .with_line_join(LineJoin::Round);
-
-        let outline = Path::new(|b| {
-            b.move_to(Point::new(21.0 * s, 6.0 * s));
-            b.line_to(Point::new(8.5 * s, 6.0 * s));
-            b.line_to(Point::new(2.5 * s, 12.0 * s));
-            b.line_to(Point::new(8.5 * s, 18.0 * s));
-            b.line_to(Point::new(21.0 * s, 18.0 * s));
-            b.close();
-        });
-        frame.stroke(&outline, stroke);
-
-        frame.stroke(
-            &Path::line(Point::new(11.5 * s, 9.5 * s), Point::new(16.5 * s, 14.5 * s)),
-            stroke,
-        );
-        frame.stroke(
-            &Path::line(Point::new(16.5 * s, 9.5 * s), Point::new(11.5 * s, 14.5 * s)),
-            stroke,
-        );
+        for line in self.lines() {
+            let path = Path::new(|b| {
+                for (i, (x, y)) in line.iter().enumerate() {
+                    let at = Point::new(x * s, y * s);
+                    if i == 0 { b.move_to(at) } else { b.line_to(at) }
+                }
+            });
+            frame.stroke(&path, stroke);
+        }
         vec![frame.into_geometry()]
     }
 }
