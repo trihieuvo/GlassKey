@@ -70,7 +70,7 @@ impl GlassAnim {
     fn new() -> Self {
         Self {
             reveal: Reveal::shown(),
-            label_fade: Spring::new(1.0, 30.0, 1.0),
+            label_fade: Spring::new(1.0, 22.0, 1.0),
             cursor: Glide::new(),
             pulses: Vec::new(),
             last_tick: None,
@@ -1813,7 +1813,7 @@ mod tests {
             assert!(!ui.anim.cursor.is_animating(), "the cursor must not fly");
             assert!(ui.anim.cursor.frame().is_some());
             assert!(!ui.anim.label_fade.is_settled(), "labels fade in");
-            for _ in 0..30 {
+            for _ in 0..45 {
                 ui.anim.label_fade.step(1.0 / 60.0);
             }
             assert_eq!(ui.anim.label_fade.value, 1.0);
