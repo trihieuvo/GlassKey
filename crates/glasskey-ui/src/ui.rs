@@ -42,7 +42,8 @@ const FONT_BOLD: Font = Font {
 };
 
 pub struct GlassAnim {
-    pub layer_swell: Spring,
+    /// Opacity of the key labels: they dissolve in after a layer switch.
+    pub label_fade: Spring,
     /// The gamepad cursor.
     pub drop: Droplet,
     /// Keys still wobbling from a press.
@@ -53,17 +54,20 @@ pub struct GlassAnim {
 impl GlassAnim {
     fn new() -> Self {
         Self {
-            layer_swell: Spring::new(1.0, 18.0, 0.42),
+            label_fade: Spring::new(1.0, 30.0, 1.0),
             drop: Droplet::new(),
             pulses: Vec::new(),
             last_tick: None,
         }
     }
 
-    fn trigger_layer_swell(&mut self) {
-        self.layer_swell.snap_to(0.0);
-        self.layer_swell.set_target(1.0);
+    /// The glass stays put on a layer switch: only the labels fade in, and the
+    /// cursor is on its new key at once instead of flying there by itself.
+    fn layer_changed(&mut self, fade: bool) {
+        self.label_fade.snap_to(if fade { 0.0 } else { 1.0 });
+        self.label_fade.set_target(1.0);
         self.pulses.clear();
+        self.drop.clear();
     }
 
     fn press(&mut self, layer: Layer, row: usize, col: usize) {
@@ -79,7 +83,7 @@ impl GlassAnim {
     }
 
     pub fn is_animating(&self) -> bool {
-        !self.layer_swell.is_settled() || self.drop.is_animating() || !self.pulses.is_empty()
+        !self.label_fade.is_settled() || self.drop.is_animating() || !self.pulses.is_empty()
     }
 
     fn step(&mut self, now: Instant) {
@@ -89,7 +93,7 @@ impl GlassAnim {
             .clamp(0.0, 0.05);
         self.last_tick = Some(now);
         let dt = glass::motion_dt(dt);
-        self.layer_swell.step(dt);
+        self.label_fade.step(dt);
         self.drop.step(dt);
         self.pulses.retain_mut(|p| p.3.step(dt));
         if !self.is_animating() {
@@ -274,7 +278,11 @@ fn under_drop(ui: &GlassKeyUi, key: Area) -> bool {
 }
 
 fn update(ui: &mut GlassKeyUi, message: Message) -> Task<Message> {
+    let layer = ui.osk.layer();
     let task = apply(ui, message);
+    if ui.osk.layer() != layer {
+        ui.anim.layer_changed(ui.render_caps.is_gpu);
+    }
     sync_drop(ui);
     task
 }
@@ -335,7 +343,6 @@ fn apply(ui: &mut GlassKeyUi, message: Message) -> Task<Message> {
             ui.repeat.stop();
             if ui.osk.layer() != layer {
                 ui.osk.set_layer(layer);
-                ui.anim.trigger_layer_swell();
             }
             Task::none()
         }
@@ -396,14 +403,12 @@ fn apply(ui: &mut GlassKeyUi, message: Message) -> Task<Message> {
                     ui.repeat.stop();
                     if ui.osk.layer() != Layer::Main {
                         ui.osk.set_layer(Layer::Main);
-                        ui.anim.trigger_layer_swell();
                     }
                 }
                 PadAction::LayerNext => {
                     ui.repeat.stop();
                     if ui.osk.layer() != Layer::SymFn {
                         ui.osk.set_layer(Layer::SymFn);
-                        ui.anim.trigger_layer_swell();
                     }
                 }
                 PadAction::CycleIm => {
@@ -656,19 +661,11 @@ fn build_glass_scene(ui: &GlassKeyUi, shader_active: bool) -> GlassScene {
 
     let layer = ui.osk.layer();
     let caps_lock = ui.osk.caps_lock();
-    let swell = ui.anim.layer_swell.value.clamp(0.75, 1.08);
     let areas = key_areas(ui);
-    let center = content_area(ui).center();
 
     for (r_idx, (key_row, row_areas)) in rows(layer).iter().zip(&areas).enumerate() {
         for (c_idx, (key_def, area)) in key_row.iter().zip(row_areas).enumerate() {
-            // Layer switches swell the grid gently around its centre.
-            let mut area = Area::new(
-                center.0 + (area.x - center.0) * swell,
-                center.1 + (area.y - center.1) * swell,
-                area.w * swell,
-                area.h * swell,
-            );
+            let mut area = *area;
             let material = match key_style_for(ui, key_def, caps_lock).0 {
                 KeyStyleKind::Alpha => Material::key(tone),
                 KeyStyleKind::Special => Material::key_quiet(tone),
@@ -1053,7 +1050,9 @@ fn keycap_widget<'a>(
 
     let active_crystal = style_kind == KeyStyleKind::ActiveCrystal;
     let solid_ink = active_crystal || on_drop;
-    let primary_color = if solid_ink {
+    let fade = ui.anim.label_fade.value.clamp(0.0, 1.0);
+    let faded = |color: Color| Color { a: color.a * fade, ..color };
+    let primary_color = faded(if solid_ink {
         theme::on_crystal()
     } else if is_focused {
         theme::ink(theme::TEXT_PRIMARY)
@@ -1067,7 +1066,7 @@ fn keycap_widget<'a>(
         theme::ink(theme::TEXT_DIM_PRIMARY)
     } else {
         theme::ink(theme::TEXT_PRIMARY)
-    };
+    });
 
     let (primary_label, hint_label) = format_key_labels(key, shift_active, caps_lock);
     let font_size = key_font_size(key, &primary_label);
@@ -1125,11 +1124,11 @@ fn keycap_widget<'a>(
             text(hint)
                 .size(11.5)
                 .font(FONT_MEDIUM)
-                .color(if solid_ink {
+                .color(faded(if solid_ink {
                     theme::on_crystal()
                 } else {
                     theme::ink(theme::TEXT_HINT)
-                }),
+                })),
         )
         .width(Length::Fill)
         .height(Length::Fill)
@@ -1709,6 +1708,23 @@ mod tests {
             .flat_map(|row| row.iter())
             .find(|k| k.id == id)
             .expect("key should exist")
+    }
+
+    #[test]
+    fn layer_switch_moves_neither_glass_nor_cursor() {
+        let mut ui = GlassKeyUi::new_layer_shell();
+        ui.render_caps.is_gpu = true;
+        let _ = update(&mut ui, Message::GamepadConnected(true));
+        for action in [PadAction::LayerNext, PadAction::LayerPrev] {
+            let _ = update(&mut ui, Message::PadDown(action));
+            assert!(!ui.anim.drop.is_animating(), "the cursor must not fly");
+            assert_eq!(ui.anim.drop.frame().unwrap().solid, 1.0);
+            assert!(!ui.anim.label_fade.is_settled(), "labels fade in");
+            for _ in 0..30 {
+                ui.anim.label_fade.step(1.0 / 60.0);
+            }
+            assert_eq!(ui.anim.label_fade.value, 1.0);
+        }
     }
 
     #[test]

@@ -62,11 +62,17 @@ impl OskState {
     }
 
     pub fn set_layer(&mut self, layer: Layer) {
+        let (row, col) = self.focus;
+        let center = center_units(rows(self.layer)[row], col);
         self.layer = layer;
         self.clamp_focus();
+        // Layers cut their rows differently: stay on the key at the same spot.
+        if let Some(center) = center {
+            self.focus.1 = closest_col_by_center(rows(layer)[self.focus.0], center);
+        }
     }
 
-    /// Toggles between `Layer::Main` and `Layer::SymFn`, clamping focus cleanly.
+    /// Toggles between `Layer::Main` and `Layer::SymFn`, keeping focus in place.
     pub fn toggle_layer(&mut self) {
         let next = match self.layer {
             Layer::Main => Layer::SymFn,
@@ -578,6 +584,29 @@ mod tests {
         assert_eq!(state.layer(), Layer::Main);
         assert!(state.focus().0 < rows(Layer::Main).len());
         assert!(state.focus().1 < rows(Layer::Main)[state.focus().0].len());
+    }
+
+    #[test]
+    fn layer_switch_keeps_focus_at_the_same_spot() {
+        for (row, keys) in rows(Layer::Main).iter().enumerate() {
+            for col in 0..keys.len() {
+                let mut state = OskState::new();
+                state.set_focus(row, col);
+                let before = center_units(keys, col).unwrap();
+                state.set_layer(Layer::SymFn);
+                let (r, c) = state.focus();
+                let sym_row = rows(Layer::SymFn)[r];
+                let after = center_units(sym_row, c).unwrap();
+                assert_eq!(r, row);
+                let reach = sym_row[c].width_units as f32 / 2.0 + 1.0;
+                assert!((after - before).abs() <= reach, "{}", keys[col].id);
+            }
+        }
+        // The home key survives a round trip.
+        let mut state = OskState::new();
+        state.set_layer(Layer::SymFn);
+        state.set_layer(Layer::Main);
+        assert_eq!(state.focused_key().id, "g");
     }
 
     #[test]
