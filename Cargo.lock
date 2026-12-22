@@ -788,18 +788,18 @@ checksum = "151665d9be52f9bb40fc7966565d39666f2d1e69233571b71b87791c7e0528b3"
 
 [[package]]
 name = "glasskey-core"
-version = "0.1.0"
+version = "1.0.0"
 
 [[package]]
 name = "glasskey-ipc"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "zbus",
 ]
 
 [[package]]
 name = "glasskey-ui"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "bytemuck",
  "futures-channel",
@@ -823,7 +823,7 @@ dependencies = [
 
 [[package]]
 name = "glasskeyd"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "futures-channel",
  "futures-util",

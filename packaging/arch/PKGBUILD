@@ -5,8 +5,8 @@
 # Install: sudo pacman -U glasskey-*.pkg.tar.zst
 
 pkgname=glasskey
-pkgver=0.1.0
-pkgrel=9
+pkgver=1.0.0
+pkgrel=1
 pkgdesc="Pure Rust Optical Liquid Glass virtual keyboard for Linux"
 arch=('x86_64')
 url="https://github.com/trihieuvo/GlassKey"
